@@ -5,6 +5,7 @@
 [![ToneWatch 0.6.3+](https://img.shields.io/badge/ToneWatch-0.6.3%2B-2563eb)](https://github.com/JustBeanie/tonewatch/releases)
 [![HACS custom repository](https://img.shields.io/badge/HACS-custom%20repository-41bdf5)](https://www.hacs.dev/docs/publish/integration/)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-35465f)](LICENSE)
+[![cortisol: low](.github/low-cortisol.svg)](CONTRIBUTING.md#using-ai-tools)
 
 ToneWatch detects radio paging tones, records the following dispatch, and sends alerts. This custom integration connects a ToneWatch app to Home Assistant over the local API and a push WebSocket. It adds event entities, operational status, and a **ToneWatch** entry in Home Assistant's **Media** tab.
 
