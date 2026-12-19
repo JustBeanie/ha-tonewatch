@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import pytest
+from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import ATTR_RESTORED, STATE_UNAVAILABLE, Platform
 from homeassistant.core import HomeAssistantError
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.recorder.common import async_wait_recording_done
 
 from custom_components.tonewatch import api
 from custom_components.tonewatch.binary_sensor import CadFeedConnectedSensor, SquelchOpenSensor
@@ -399,6 +402,94 @@ async def test_new_health_and_activity_entities(
     await hass.async_block_till_done()
     enriched = _state_for(hass, registry, "event", "instance-1_activity_call_enriched")
     assert enriched.attributes["incident"] == {"type": "Fire"}
+
+
+# Invented CAD incident in the shape ToneWatch sends.
+INCIDENT = {
+    "feed_id": "dispatch",
+    "incident_id": "inc-2041",
+    "agency": {"name": "Fixture Fire", "key": "fixture-fire", "category": "fire"},
+    "type": {"raw": "STRUCTURE FIRE", "key": "structure-fire", "code": "SF"},
+    "address_clean": "100 Example Way",
+    "cross_streets": ["Sample Street", "Fixture Avenue"],
+    "municipality": {"raw": "EXAMPLETON", "name": "Exampleton"},
+    "received_at": "2026-11-18T00:00:30+00:00",
+    "narrative": "Caller at 100 Example Way reports smoke",
+}
+
+
+async def test_call_enriched_strips_incident_address_and_is_unrecorded(
+    recorder_mock: Any,
+    hass: Any,
+    entry: MockConfigEntry,
+    initial_state: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry.add_to_hass(hass)
+    coordinator = await _setup(hass, entry, initial_state, monkeypatch, api)
+    coordinator.latest_state["last_call"] = {"call_id": "call-1", "toneset_id": "fire"}
+    registry = er.async_get(hass)
+    await coordinator._handle_message(
+        {
+            "type": "call_enriched",
+            "data": {
+                "call_id": "call-1",
+                "feed_id": "dispatch",
+                "incident_id": "inc-2041",
+                "matched_at": "2026-11-18T00:01:00Z",
+                "incident": INCIDENT,
+            },
+        }
+    )
+    await hass.async_block_till_done()
+    enriched = _state_for(hass, registry, "event", "instance-1_activity_call_enriched")
+    assert enriched.attributes["incident"] == {
+        key: INCIDENT[key]
+        for key in ("feed_id", "incident_id", "agency", "type", "municipality", "received_at")
+    }
+    assert enriched.attributes["incident_id"] == "inc-2041"
+    assert "Example Way" not in str(hass.states.async_all())
+    assert "Example Way" not in str(coordinator.latest_state["last_call"])
+    assert enriched.state_info is not None
+    assert "incident" in enriched.state_info["unrecorded_attributes"]
+
+    # Opting in adds the address and cross streets, but never the narrative.
+    hass.config_entries.async_update_entry(entry, options={"include_incident_address": True})
+    await coordinator._handle_message(
+        {
+            "type": "call_enriched",
+            "data": {
+                "call_id": "call-1",
+                "incident_id": "inc-2041",
+                "matched_at": "2026-11-18T00:02:00Z",
+                "incident": INCIDENT,
+            },
+        }
+    )
+    await hass.async_block_till_done()
+    enriched = _state_for(hass, registry, "event", "instance-1_activity_call_enriched")
+    assert enriched.attributes["incident"]["address_clean"] == "100 Example Way"
+    assert enriched.attributes["incident"]["cross_streets"] == INCIDENT["cross_streets"]
+    assert "narrative" not in enriched.attributes["incident"]
+    assert coordinator.latest_state["last_call"]["cad_incident"]["address_clean"] == (
+        "100 Example Way"
+    )
+
+    # Even opted in, the incident never reaches the recorder.
+    await async_wait_recording_done(hass)
+    history = await recorder_mock.async_add_executor_job(
+        state_changes_during_period,
+        hass,
+        dt_util.utcnow() - timedelta(hours=1),
+        None,
+        enriched.entity_id,
+    )
+    recorded = history[enriched.entity_id]
+    assert recorded
+    for state in recorded:
+        assert "incident" not in state.attributes
+        assert "Example Way" not in str(state.attributes)
+    assert recorded[-1].attributes["incident_id"] == "inc-2041"
 
 
 async def test_config_change_adds_new_tone_set_and_feed(

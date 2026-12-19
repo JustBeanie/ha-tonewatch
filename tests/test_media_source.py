@@ -200,7 +200,7 @@ async def test_media_source_live_and_discovered_clips(
             return Head()
 
     monkeypatch.setattr(coordinator, "_async_api_json", fake_json)
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     hass.data.setdefault(DOMAIN, {})[media_entry.entry_id] = coordinator
     source = media_source.ToneWatchMediaSource(hass)
     live = await source.async_browse_media(
@@ -262,7 +262,7 @@ async def test_media_proxy_requires_ha_auth_forwards_range_and_redacts_token(
             captured.update(url=url, kwargs=kwargs)
             return Response()
 
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     view = media_source.ToneWatchMediaView(hass)
     request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/42")
     request[KEY_AUTHENTICATED] = False
@@ -325,7 +325,7 @@ async def test_media_proxy_maps_not_found_and_forwards_range_status(
         def get(self, _url: str, **_kwargs: Any) -> Response:
             return Response()
 
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     view = media_source.ToneWatchMediaView(hass)
     request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/42")
     request[KEY_AUTHENTICATED] = True
@@ -349,7 +349,7 @@ async def test_media_proxy_maps_upstream_client_error(
         def get(self, _url: str, **_kwargs: Any) -> Any:
             raise aiohttp.ClientConnectionError
 
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     view = media_source.ToneWatchMediaView(hass)
     request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/42")
     request[KEY_AUTHENTICATED] = True
@@ -463,7 +463,7 @@ async def test_c_media_proxy_explains_an_archived_recording(
         def get(self, _url: str, **_kwargs: Any) -> Response:
             return Response()
 
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     view = media_source.ToneWatchMediaView(hass)
     request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/50")
     request[KEY_AUTHENTICATED] = True
@@ -474,3 +474,38 @@ async def test_c_media_proxy_explains_an_archived_recording(
     assert raised.value.text.startswith(expected)
     assert "recording_archived" not in raised.value.text
     assert "fixture-token" not in raised.value.text
+
+
+# Arabic-Indic and full-width digits pass str.isdigit() but are not recording ids.
+NON_ASCII_DIGITS = ["\u0664\u0662", "\uff14\uff12", "4\u00b2"]
+
+
+@pytest.mark.parametrize("recording_id", NON_ASCII_DIGITS)
+async def test_media_proxy_accepts_only_ascii_digit_ids(
+    hass: Any, media_entry: MockConfigEntry, monkeypatch: Any, recording_id: str
+) -> None:
+    coordinator = ToneWatchCoordinator(hass, media_entry)
+    hass.data.setdefault(DOMAIN, {})[media_entry.entry_id] = coordinator
+    requested: list[str] = []
+
+    class Session:
+        def get(self, url: str, **_kwargs: Any) -> Any:
+            requested.append(url)
+            raise aiohttp.ClientConnectionError
+
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
+    view = media_source.ToneWatchMediaView(hass)
+    request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/x")
+    request[KEY_AUTHENTICATED] = True
+    with pytest.raises(web.HTTPNotFound):
+        await view.get(request, media_entry.entry_id, recording_id)
+    assert requested == []
+    source = media_source.ToneWatchMediaSource(hass)
+    with pytest.raises(Unresolvable):
+        await source.async_resolve_media(
+            MediaSourceItem(hass, DOMAIN, f"recording/media-entry/{recording_id}/mp3", None)
+        )
+    with pytest.raises(Unresolvable):
+        await source.async_browse_media(
+            MediaSourceItem(hass, DOMAIN, f"instance/media-entry/recordings/{recording_id}", None)
+        )
