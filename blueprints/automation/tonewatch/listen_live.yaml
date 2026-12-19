@@ -1,0 +1,31 @@
+blueprint:
+  name: ToneWatch - listen live
+  description: Play a ToneWatch source live on a media player when a chosen trigger fires.
+  domain: automation
+  source_url: https://github.com/JustBeanie/ha-tonewatch/blob/main/blueprints/automation/tonewatch/listen_live.yaml
+  homeassistant:
+    min_version: "2026.2.0"
+  input:
+    start_trigger:
+      name: Trigger
+      description: What starts live playback, for example a ToneWatch event entity changing.
+      selector:
+        trigger: {}
+    source_id:
+      name: Source
+      description: ID of the ToneWatch source. Its live stream must be enabled in ToneWatch.
+      selector:
+        text: {}
+    media_player:
+      name: Media player
+      description: The player for the live stream.
+      selector:
+        entity:
+          domain: media_player
+triggers: !input start_trigger
+actions:
+  - action: tonewatch.play_live
+    data:
+      source_id: !input source_id
+      media_player: !input media_player
+mode: single

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Play live feeds through an authenticated Home Assistant proxy. A fresh signed stream URL is minted on the server for each playback and never reaches the player, browser, entity state, or log, and the upstream stream is closed when the player disconnects.
+- Add the `tonewatch.play_live` action and the `listen_live` blueprint.
+- Add `agency_id`, `agency_name`, and `agency_kind` to the `tonewatch_detected` event and tone set event entities when a call has an agency.
+- Add a `geo_location` entity for each open call at the responding agency's own location, removed when the call closes.
+- Document how ToneWatch's Meshtastic target and Home Assistant's Meshtastic integration relate.
+
 ## 0.3.0
 
 - Add an instance-aware Home Assistant Media browser for recordings, discovered-tone clips, and live feeds.

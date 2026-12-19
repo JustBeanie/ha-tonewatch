@@ -70,6 +70,38 @@
       "call_enriched": {"name": "CAD-enriched call"}
     },
     "switch": {"tone_set": {"name": "{name}"}},
-    "button": {"tone_set_test": {"name": "Test {name}"}}
+    "button": {"tone_set_test": {"name": "Test {name}"}},
+    "geo_location": {"agency_location": {"name": "{name}"}}
+  },
+  "services": {
+    "play_live": {
+      "name": "Play live",
+      "description": "Plays a ToneWatch source live on a media player through Home Assistant.",
+      "fields": {
+        "source_id": {
+          "name": "Source",
+          "description": "ID of the ToneWatch source to play. Its live stream must be enabled in ToneWatch."
+        },
+        "media_player": {
+          "name": "Media player",
+          "description": "Media player that plays the live stream."
+        },
+        "config_entry_id": {
+          "name": "ToneWatch instance",
+          "description": "Instance that owns the source. Needed only when several instances share a source ID."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "live_source_unavailable": {
+      "message": "ToneWatch live source {source_id} is unknown, has live streaming disabled, or cannot be reached."
+    },
+    "instance_not_loaded": {
+      "message": "ToneWatch instance {config_entry_id} is not loaded."
+    },
+    "instance_ambiguous": {
+      "message": "More than one ToneWatch instance has source {source_id}. Choose the instance."
+    }
   }
 }
