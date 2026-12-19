@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 
 from .agency import agency_fields
 from .api import ToneWatchCoordinator
+from .call_data import archive_fields, transcript_attributes, transcript_fields
 from .entity import ToneWatchEntity
 
 PARALLEL_UPDATES = 0
@@ -24,6 +25,8 @@ async def async_setup_entry(
         [
             ToneWatchActivityEvent(coordinator, "tone_discovered"),
             ToneWatchActivityEvent(coordinator, "call_enriched"),
+            ToneWatchTranscriptEvent(coordinator),
+            ToneWatchArchiveEvent(coordinator),
         ]
     )
 
@@ -98,6 +101,15 @@ class ToneWatchEvent(ToneWatchEntity, EventEntity):
         }
         attrs["drill"] = data.get("drill", False)
         attrs.update(agency_fields(data.get("agency")))
+        call_id = data.get("call_id")
+        if call_id in (None, ""):
+            return attrs
+        transcript = self.coordinator.latest_state.get("transcripts", {}).get(str(call_id))
+        if isinstance(transcript, dict):
+            attrs.update(transcript_attributes(transcript))
+        targets = self.coordinator.latest_state.get("archives", {}).get(str(call_id))
+        if isinstance(targets, dict):
+            attrs["archive"] = list(targets.values())
         return attrs
 
     def _recording_proxy_url(self, value: Any) -> str | None:
@@ -115,37 +127,89 @@ class ToneWatchActivityEvent(ToneWatchEntity, EventEntity):
         self.event_name = event_name
         self._attr_event_types = [event_name]
         self._attr_translation_key = event_name
-        self._seen_event: tuple[Any, Any] | None = None
+        self._seen_event: tuple[Any, ...] | None = None
+
+    def _accepts(self, data: dict[str, Any]) -> bool:
+        """Return whether a message carries what this entity needs to fire."""
+        return True
+
+    def _marker(self, data: dict[str, Any]) -> tuple[Any, ...]:
+        """Identify one upstream message so a repeated coordinator update fires once."""
+        return (
+            data.get("cluster_id") or data.get("call_id"),
+            data.get("observed_at") or data.get("matched_at"),
+        )
+
+    def _attributes(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Return the event attributes for one upstream message."""
+        attrs: dict[str, Any] = {
+            key: data.get(key)
+            for key in (
+                "call_id",
+                "source_id",
+                "cluster_id",
+                "count",
+                "feed_id",
+                "incident_id",
+                "incident",
+                "test",
+                "drill",
+            )
+            if key in data
+        }
+        candidate = data.get("candidate")
+        if isinstance(candidate, dict):
+            attrs["frequencies"] = candidate.get("frequencies")
+            attrs["durations"] = candidate.get("durations")
+        return attrs
 
     def _handle_coordinator_update(self) -> None:
         event = self.coordinator.latest_state.get("last_event") or {}
-        expected = {"tone_discovered": "tone_discovered", "call_enriched": "call_enriched"}
-        if event.get("type") == expected[self.event_name]:
-            data = event.get("data", {})
-            marker = (
-                data.get("cluster_id") or data.get("call_id"),
-                data.get("observed_at") or data.get("matched_at"),
-            )
+        data = event.get("data")
+        if event.get("type") == self.event_name and isinstance(data, dict) and self._accepts(data):
+            marker = self._marker(data)
             if marker != self._seen_event:
                 self._seen_event = marker
-                attrs = {
-                    key: data.get(key)
-                    for key in (
-                        "call_id",
-                        "source_id",
-                        "cluster_id",
-                        "count",
-                        "feed_id",
-                        "incident_id",
-                        "incident",
-                        "test",
-                        "drill",
-                    )
-                    if key in data
-                }
-                candidate = data.get("candidate")
-                if isinstance(candidate, dict):
-                    attrs["frequencies"] = candidate.get("frequencies")
-                    attrs["durations"] = candidate.get("durations")
-                self._trigger_event(self.event_name, attrs)
+                self._trigger_event(self.event_name, self._attributes(data))
         super()._handle_coordinator_update()
+
+
+class ToneWatchTranscriptEvent(ToneWatchActivityEvent):
+    """Fire when ToneWatch stores a transcript for a closed call."""
+
+    def __init__(self, coordinator: ToneWatchCoordinator) -> None:
+        super().__init__(coordinator, "call_transcribed")
+
+    def _accepts(self, data: dict[str, Any]) -> bool:
+        return data.get("call_id") not in (None, "")
+
+    def _marker(self, data: dict[str, Any]) -> tuple[Any, ...]:
+        return (data.get("call_id"), data.get("created_at"))
+
+    def _attributes(self, data: dict[str, Any]) -> dict[str, Any]:
+        transcript = transcript_fields(data)
+        attrs = {key: value for key, value in transcript.items() if key != "text"}
+        attrs.update(transcript_attributes(transcript))
+        return attrs
+
+
+class ToneWatchArchiveEvent(ToneWatchActivityEvent):
+    """Fire when ToneWatch verifies a call's upload to an archive target."""
+
+    def __init__(self, coordinator: ToneWatchCoordinator) -> None:
+        super().__init__(coordinator, "call_archived")
+
+    def _accepts(self, data: dict[str, Any]) -> bool:
+        return data.get("call_id") not in (None, "") and data.get("target_id") not in (None, "")
+
+    def _marker(self, data: dict[str, Any]) -> tuple[Any, ...]:
+        return (data.get("call_id"), data.get("target_id"), data.get("archived_at"))
+
+    def _attributes(self, data: dict[str, Any]) -> dict[str, Any]:
+        call_id = str(data.get("call_id"))
+        targets = self.coordinator.latest_state.get("archives", {}).get(call_id, {})
+        return {
+            "call_id": call_id,
+            **archive_fields(data),
+            "archive": list(targets.values()) if isinstance(targets, dict) else [],
+        }

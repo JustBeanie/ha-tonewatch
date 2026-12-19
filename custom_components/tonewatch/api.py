@@ -18,11 +18,15 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .agency import agency_fields, agency_location
+from .call_data import archive_fields, transcript_fields
 from .const import (
     BASE_BACKOFF,
     DOMAIN,
+    EVENT_CALL_ARCHIVED,
+    EVENT_CALL_TRANSCRIBED,
     EVENT_TOPICS,
     MAX_BACKOFF,
+    MAX_TRACKED_CALLS,
     WS_PATH,
 )
 from .repairs import async_update_repairs
@@ -80,6 +84,8 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
             "by_type": {},
             "recording_events": {},
             "active_calls": {},
+            "transcripts": {},
+            "archives": {},
         }
         self._connected = False
         self._disconnected_at: float | None = None
@@ -425,8 +431,57 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
             last_call = self.latest_state.get("last_call", {})
             if isinstance(last_call, dict) and last_call.get("call_id") == data.get("call_id"):
                 last_call["cad_incident"] = data.get("incident")
+        elif event_type == "call_transcribed":
+            self._apply_transcript(data)
+        elif event_type == "call_archived":
+            self._apply_archive(data)
         elif event_type == "ConfigChanged":
             self.hass.async_create_task(self._async_refresh_config())
+
+    def _recent_calls(self, key: str) -> dict[str, Any] | None:
+        """Return a per-call store from the state projection, or None if it is malformed."""
+        store = self.latest_state.setdefault(key, {})
+        return store if isinstance(store, dict) else None
+
+    @staticmethod
+    def _remember(store: dict[str, Any], call_id: str, value: Any) -> None:
+        """Store a value for a call, keeping only the most recently updated calls."""
+        store.pop(call_id, None)
+        store[call_id] = value
+        while len(store) > MAX_TRACKED_CALLS:
+            del store[next(iter(store))]
+
+    def _apply_transcript(self, data: dict[str, Any]) -> None:
+        """Keep a call's transcript and publish it in full on the event bus.
+
+        Transcripts can contain personal information, so their text is never logged.
+        """
+        transcript = transcript_fields(data)
+        call_id = transcript.get("call_id")
+        store = self._recent_calls("transcripts")
+        if call_id in (None, "") or store is None:
+            return
+        transcript["call_id"] = str(call_id)
+        self._remember(store, str(call_id), transcript)
+        self.hass.bus.async_fire(EVENT_CALL_TRANSCRIBED, dict(transcript))
+
+    def _apply_archive(self, data: dict[str, Any]) -> None:
+        """Accumulate per-target archive status for a call and publish each upload."""
+        call_id = data.get("call_id")
+        status = archive_fields(data)
+        target_id = status.get("target_id")
+        store = self._recent_calls("archives")
+        if call_id in (None, "") or target_id in (None, "") or store is None:
+            return
+        targets = store.get(str(call_id))
+        targets = dict(targets) if isinstance(targets, dict) else {}
+        # A target that archives the same call again replaces its earlier status.
+        targets[str(target_id)] = status
+        self._remember(store, str(call_id), targets)
+        self.hass.bus.async_fire(
+            EVENT_CALL_ARCHIVED,
+            {"call_id": str(call_id), **status, "archive": list(targets.values())},
+        )
 
     def _track_active_call(self, data: dict[str, Any]) -> None:
         """Remember an open call whose agency has coordinates, for geo_location entities."""
