@@ -157,6 +157,8 @@ async def test_setup_creates_expected_entities_and_unloads(
         "instance-1_event_fire",
         "instance-1_activity_tone_discovered",
         "instance-1_activity_call_enriched",
+        "instance-1_activity_call_transcribed",
+        "instance-1_activity_call_archived",
         "instance-1_last_call",
         "instance-1_storage_forecast",
         "instance-1_call_active",

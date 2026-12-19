@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/JustBeanie/ha-tonewatch/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JustBeanie/ha-tonewatch/actions/workflows/ci.yml)
 [![Home Assistant 2026.2+](https://img.shields.io/badge/Home%20Assistant-2026.2%2B-2563eb)](https://www.home-assistant.io/)
-[![ToneWatch 0.6.3+](https://img.shields.io/badge/ToneWatch-0.6.3%2B-2563eb)](https://github.com/JustBeanie/tonewatch/releases)
+[![ToneWatch 0.7.0+](https://img.shields.io/badge/ToneWatch-0.7.0%2B-2563eb)](https://github.com/JustBeanie/tonewatch/releases)
 [![HACS custom repository](https://img.shields.io/badge/HACS-custom%20repository-41bdf5)](https://www.hacs.dev/docs/publish/integration/)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-35465f)](LICENSE)
 [![cortisol: low](https://img.shields.io/badge/cortisol-low-6B8F71?style=flat&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTQgMjFjLS42LTYgMi4yLTExLjYgOS0xNC41IDMtMS4zIDUuOC0xLjYgNy0xLjUuNCA0LjgtMS4yIDkuNi01IDEyLjQtMi43IDItNiAyLjYtOC42IDIuMUw0IDIxem0yLjItMi4zYzIuNi0zLjggNi02LjcgMTAuMy04LjgtNC42IDEuMy04LjQgNC4zLTEwLjMgOC44eiIvPjwvc3ZnPg%3D%3D)](CHILL.md)
@@ -13,7 +13,7 @@ ToneWatch detects radio paging tones, records the following dispatch, and sends 
 
 ## Get started
 
-You need Home Assistant **2026.2 or newer**, ToneWatch **0.6.3 or newer**, and a ToneWatch API token. The Home Assistant host must be able to reach the ToneWatch API, normally on port `8099`.
+You need Home Assistant **2026.2 or newer**, ToneWatch **0.7.0 or newer**, and a ToneWatch API token. The Home Assistant host must be able to reach the ToneWatch API, normally on port `8099`.
 
 1. In HACS, add `https://github.com/JustBeanie/ha-tonewatch` as a **custom integration repository**.
 2. Install **ToneWatch** and restart Home Assistant.
@@ -28,7 +28,7 @@ To change the host, port, or token later, open **Settings → Devices & services
 
 | Area | What it provides |
 | --- | --- |
-| Events | `pre_alert` and `recording_ready` for each tone set, plus discovered tones and CAD-enriched calls. |
+| Events | `pre_alert` and `recording_ready` for each tone set, plus discovered tones, CAD-enriched calls, call transcripts, and archived calls. |
 | Status | Last call, active call, feed health, CAD feed connectivity and active incidents, alert delivery failures, and optional squelch and storage diagnostics. |
 | Controls | A switch to enable each tone set and a button to run its test. |
 | Media | Recordings by date, discovered-tone evidence clips, and enabled live feeds, separated by ToneWatch instance. |
@@ -55,6 +55,14 @@ data:
 ```
 
 `source_id` is the ToneWatch source ID. If several ToneWatch instances have a source with the same ID, also set `config_entry_id` to choose the instance. The action fails with an error if the source is unknown, its live stream is disabled, or ToneWatch cannot be reached. Rebroadcasting public-safety radio may be restricted where you live.
+
+### Transcripts and archive status
+
+When ToneWatch transcribes a call, the **Call transcript** event entity fires `call_transcribed`, and the tone set's event entity shows the transcript for its latest call. Both carry the text in a `transcript` attribute together with `call_id`, `engine`, `model`, `language`, and `created_at`. Home Assistant's recorder refuses large attributes, so a long transcript is shortened in attributes, ends with `…`, and sets `transcript_truncated` to `true`. The full text is always in the `tonewatch_call_transcribed` bus event, in its `text` field, along with `call_id`, `engine`, `model`, `language`, `created_at`, `source_id`, `test`, and `drill`. Transcripts can contain names, addresses, and medical details: the integration never writes them to the log, but they are stored in the recorder history of these entities, so exclude the entities from the recorder if that matters to you.
+
+When ToneWatch uploads a call to an archive target and verifies it, the **Archived call** event entity fires `call_archived` with `call_id`, `target_id`, `target_name`, `target_type`, `object_key`, `bytes_uploaded`, `retention`, and `archived_at`. Its `archive` attribute lists every target the call has reached so far, and the tone set's event entity carries the same `archive` list for its latest call. The `tonewatch_call_archived` bus event has the same fields. Transcripts and archive status are kept for the 50 most recent calls.
+
+In the Media tab, a recording that ToneWatch has moved off local storage is labeled "archived to" its target. It still plays through the same proxy, because ToneWatch fetches it from the archive. If the archive cannot serve it at that moment, the proxy answers with HTTP 409 and a message that names the archive target, so playback fails instead of hanging.
 
 ### Agency data and map entities
 

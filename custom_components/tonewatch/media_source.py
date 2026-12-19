@@ -21,6 +21,7 @@ from homeassistant.components.media_source.models import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import KEY_AUTHENTICATED, HomeAssistantView
+from homeassistant.helpers.translation import async_get_exception_message
 
 from .const import DOMAIN
 from .urls import recording_url
@@ -246,6 +247,9 @@ class ToneWatchMediaSource(MediaSource):
                     f"{', '.join(names) or 'ToneWatch'} · "
                     f"{recording.get('duration_s', 0)} s"
                 )
+                archived_to = _archived_to(detail, recording)
+                if archived_to is not None:
+                    title = f"{title} · archived to {archived_to}"
                 children.append(
                     _playable(f"recording/{entry_id}/{recording['id']}/{fmt}", title, _mime(fmt))
                 )
@@ -303,6 +307,47 @@ class ToneWatchMediaSource(MediaSource):
         raise Unresolvable(f"Unknown ToneWatch media id: {item.identifier}")
 
 
+def _archived_to(detail: dict[str, Any], recording: dict[str, Any]) -> str | None:
+    """Name the archive target a recording was offloaded to, or None if it is local.
+
+    ToneWatch still serves an offloaded recording by fetching it from the archive, so
+    playback goes through the same proxy.
+    """
+    if not recording.get("archived_at"):
+        return None
+    target_id = recording.get("archived_target_id")
+    archive = detail.get("archive")
+    for status in archive if isinstance(archive, list) else []:
+        if isinstance(status, dict) and status.get("target_id") == target_id:
+            if status.get("target_name"):
+                return str(status["target_name"])
+            break
+    return str(target_id) if target_id not in (None, "") else "an archive target"
+
+
+async def _archived_error(upstream: aiohttp.ClientResponse) -> web.HTTPConflict:
+    """Explain an offloaded recording that ToneWatch could not fetch from its archive.
+
+    ToneWatch answers 409 with a detail such as ``archived to <target>; ...``.
+    """
+    target: str | None = None
+    try:
+        payload = await upstream.json(content_type=None)
+    except (aiohttp.ClientError, ValueError):
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    prefix = "archived to "
+    if isinstance(detail, str) and detail.startswith(prefix):
+        target = detail[len(prefix) :].split(";", 1)[0].strip() or None
+    if target is None:
+        message = async_get_exception_message(DOMAIN, "recording_archived_unavailable")
+    else:
+        message = async_get_exception_message(
+            DOMAIN, "recording_archived_target_unavailable", {"target": target}
+        )
+    return web.HTTPConflict(text=message)
+
+
 def _parse_started(call: dict[str, Any]) -> tuple[int, int, int, datetime]:
     value = datetime.fromisoformat(str(call["started_at"]))
     return value.year, value.month, value.day, value
@@ -351,6 +396,8 @@ class ToneWatchMediaView(HomeAssistantView):
             async with session.get(upstream_url, headers=headers, timeout=timeout) as upstream:
                 if upstream.status == 404:
                     raise web.HTTPNotFound
+                if upstream.status == 409:
+                    raise await _archived_error(upstream)
                 safe_headers = {
                     key: value
                     for key, value in upstream.headers.items()
