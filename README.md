@@ -32,14 +32,35 @@ To change the host, port, or token later, open **Settings → Devices & services
 | Status | Last call, active call, feed health, CAD feed connectivity and active incidents, alert delivery failures, and optional squelch and storage diagnostics. |
 | Controls | A switch to enable each tone set and a button to run its test. |
 | Media | Recordings by date, discovered-tone evidence clips, and enabled live feeds, separated by ToneWatch instance. |
+| Map | A `geo_location` entity at the responding agency's own location while a call is open. |
+| Actions | `tonewatch.play_live` plays a live feed on a media player. |
 
 ToneWatch pushes detection and configuration changes over WebSocket. Health details refresh every minute. Entities become unavailable when the connection is down and recover when it returns. New ToneWatch configurations are reflected after a configuration-change event.
 
 ### Media tab
 
-Open **Media → ToneWatch → your instance**. Browse **Recordings** by year, month, and day, open **Discovered tone clips**, or select an enabled **Live feed**. A live stream must first be enabled in ToneWatch for both the app and that source. A fresh, short-lived URL is issued when playback starts; it is never stored in an entity state.
+Open **Media → ToneWatch → your instance**. Browse **Recordings** by year, month, and day, open **Discovered tone clips**, or select a feed under **Live feeds**. A feed is listed only when live streaming is enabled in ToneWatch for both the app and that source.
 
-Recordings and clips pass through an authenticated Home Assistant proxy. The ToneWatch API token stays on the Home Assistant server. Playback on a separate speaker requires that speaker to reach the Home Assistant URL; live playback requires it to reach the ToneWatch stream URL. The Home Assistant App may also show its shared `/media/tonewatch` files as a separate Media folder.
+Recordings, clips, and live feeds all pass through an authenticated Home Assistant proxy, so a speaker or browser only needs to reach Home Assistant. The ToneWatch API token stays on the Home Assistant server. For a live feed, Home Assistant asks ToneWatch for a fresh signed stream URL each time playback starts and uses it only on the server. The signed URL is never sent to the player or browser, stored in an entity state or attribute, or written to the log. When the player stops or disconnects, Home Assistant closes the upstream stream so ToneWatch frees the listener slot. ToneWatch checks the signed URL only when the stream opens, so a stream that is already playing continues past the URL's expiry; starting playback again gets a new URL. ToneWatch limits the number of live listeners per source and in total, and refuses new streams when the limit is reached. The Home Assistant App may also show its shared `/media/tonewatch` files as a separate Media folder.
+
+### Live feed action
+
+`tonewatch.play_live` plays a ToneWatch source live on a media player:
+
+```yaml
+action: tonewatch.play_live
+data:
+  source_id: north
+  media_player: media_player.kitchen_speaker
+```
+
+`source_id` is the ToneWatch source ID. If several ToneWatch instances have a source with the same ID, also set `config_entry_id` to choose the instance. The action fails with an error if the source is unknown, its live stream is disabled, or ToneWatch cannot be reached. Rebroadcasting public-safety radio may be restricted where you live.
+
+### Agency data and map entities
+
+When a tone set belongs to a ToneWatch agency, the `tonewatch_detected` bus event and the tone set's event entity carry `agency_id`, `agency_name`, and `agency_kind`. When the call has no agency, these keys are left out rather than set to empty values. Event entities keep their existing `agency` attribute as well.
+
+While a call is open and its agency has a location configured in ToneWatch, Home Assistant shows a `geo_location` entity for that call, so the call appears on the map. The entity's state is the distance from your Home Assistant home location, in your unit system. Its `source` is `tonewatch`, which you can use with the geolocation trigger. Its attributes are `call_id`, `source_id`, `agency_id`, `agency_name`, `agency_kind`, `test`, and `drill`. The point is always the agency's own configured location, never an incident address. The entity is removed when ToneWatch closes the call, when the WebSocket connection drops (a missed close cannot be tracked), and when the integration is unloaded.
 
 ## Automations
 
@@ -47,8 +68,9 @@ Import a bundled blueprint by pasting its source URL into **Settings → Automat
 
 - [Play dispatch audio](blueprints/automation/tonewatch/play_dispatch_audio.yaml) on a selected media player.
 - [Notify with audio](blueprints/automation/tonewatch/notify_with_audio.yaml) on a mobile device.
+- [Listen live](blueprints/automation/tonewatch/listen_live.yaml): when a trigger you choose fires, play a live feed on a media player through `tonewatch.play_live`.
 
-Select a ToneWatch event entity for the tone set. Both blueprints act on `recording_ready`, after ToneWatch has stored the recording and assigned its playable ID. iOS Companion can attach supported audio; Android receives a link in the notification. Audio attachments have platform and size limits described in the [Companion documentation](https://companion.home-assistant.io/docs/notifications/notification-attachments/).
+For the first two, select a ToneWatch event entity for the tone set. Both act on `recording_ready`, after ToneWatch has stored the recording and assigned its playable ID. iOS Companion can attach supported audio; Android receives a link in the notification. Audio attachments have platform and size limits described in the [Companion documentation](https://companion.home-assistant.io/docs/notifications/notification-attachments/).
 
 For a custom automation on Home Assistant 2026.2, trigger on a state change of the event entity and inspect its `event_type` attribute. The state itself is a timestamp, not `recording_ready`:
 
@@ -72,7 +94,38 @@ actions:
 mode: queued
 ```
 
-The `tonewatch_detected` event remains available on Home Assistant's event bus for each detection. It contains the call, tone-set, and source IDs plus test and drill flags. Event entities also carry agency or CAD details when ToneWatch supplies them.
+The `tonewatch_detected` event remains available on Home Assistant's event bus for each detection. It contains the call, tone-set, and source IDs, test and drill flags, and the agency fields when the call has an agency. Event entities also carry agency or CAD details when ToneWatch supplies them.
+
+## Meshtastic
+
+There are two ways to get a ToneWatch page onto a Meshtastic mesh. Use one of them for a given mesh, not both, or every page is sent twice.
+
+**ToneWatch's own Meshtastic target (recommended).** ToneWatch publishes the page to a Meshtastic gateway node through the gateway's MQTT JSON downlink. Home Assistant is not involved, so pages still reach the mesh when Home Assistant is down or restarting. The target already handles what a mesh needs: combining stacked tone sets into one message, the 200-byte limit with safe truncation, rate limits, removing every URL, and refusing the public channel unless you confirm it. It needs a gateway with MQTT and JSON enabled (nRF52 hardware does not support JSON) and an MQTT broker that both ToneWatch and the gateway use. See the [ToneWatch Meshtastic guide](https://github.com/JustBeanie/tonewatch/blob/main/docs/guide/meshtastic.md).
+
+**Through Home Assistant.** If your node is already connected to Home Assistant through a Meshtastic integration, such as the community Meshtastic integration available through HACS, an automation can forward ToneWatch events instead. This suits nodes that cannot do the MQTT JSON downlink, such as nRF52 boards. The automation runs only while Home Assistant and its connection to ToneWatch are up, and you take on what the ToneWatch target otherwise does for you. This example uses the integration's `meshtastic.broadcast_channel_message` action:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.your_tonewatch_tone_set
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state is not none
+         and trigger.to_state.attributes.get('event_type') == 'pre_alert'
+         and not trigger.to_state.attributes.get('test') }}
+actions:
+  - action: meshtastic.broadcast_channel_message
+    data:
+      channel: meshtastic.your_private_channel
+      message: >-
+        TONE {{ trigger.to_state.attributes.get('agency_name') or trigger.to_state.name }}
+        {{ now().strftime('%H:%M') }}
+      ack: false
+mode: queued
+```
+
+Keep the message short (Meshtastic allows 200 bytes) and never put a recording or live URL in it: the mesh is readable by anyone with the channel key, and on the default channel by anyone nearby. Add your own rate limit if pages can arrive in bursts, for example with a delay at the end and `mode: single`. Licensed amateur-radio operation forbids encryption and restricts content; follow the rules for your license, region, and band.
 
 ## Troubleshooting
 
@@ -84,6 +137,8 @@ The `tonewatch_detected` event remains available on Home Assistant's event bus f
 | Media folder empty | Check the selected instance and whether ToneWatch has stored calls or discovered-tone evidence clips. |
 | Speaker cannot play | Confirm the player can reach Home Assistant, supports the recording format, and can follow its signed media URL. |
 | Live feed missing | Enable global live streaming and the source's live-stream setting in ToneWatch. |
+| Live feed stops or will not start | ToneWatch refuses new streams when its live listener limit is reached. Stop another player or raise the limit in ToneWatch. |
+| No map entity for a call | Give the tone set's agency a location in ToneWatch. Calls without an agency location have no `geo_location` entity. |
 
 Use **Settings → Devices & services → ToneWatch → Diagnostics** for a redacted connection summary. Do not post API tokens, signed live URLs, recordings, or CAD addresses in public issues. For help, [open an issue](https://github.com/JustBeanie/ha-tonewatch/issues); for vulnerabilities, see [SECURITY.md](SECURITY.md).
 

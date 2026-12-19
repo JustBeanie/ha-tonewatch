@@ -8,6 +8,7 @@ from homeassistant.components.event import EventEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from .agency import agency_fields
 from .api import ToneWatchCoordinator
 from .entity import ToneWatchEntity
 
@@ -68,6 +69,7 @@ class ToneWatchEvent(ToneWatchEntity, EventEntity):
             attrs = {
                 key: data.get(key) for key in ("call_id", "test", "drill", "source_id", "agency")
             }
+            attrs.update(agency_fields(data.get("agency")))
             attrs["toneset_id"] = self.item_id
             attrs["recording_proxy_url"] = self._recording_proxy_url(data.get("recording_id"))
             attrs["recording_url"] = attrs["recording_proxy_url"]
@@ -87,14 +89,16 @@ class ToneWatchEvent(ToneWatchEntity, EventEntity):
             .get("recording_id")
         )
         proxy_url = self._recording_proxy_url(recording)
-        return {
+        attrs: dict[str, Any] = {
             "call_id": data.get("call_id"),
             "toneset_id": data.get("toneset_id"),
             "recording_url": proxy_url,
             "recording_proxy_url": proxy_url,
             "test": data.get("test", False),
-            "drill": data.get("drill", False),
         }
+        attrs["drill"] = data.get("drill", False)
+        attrs.update(agency_fields(data.get("agency")))
+        return attrs
 
     def _recording_proxy_url(self, value: Any) -> str | None:
         """Return the HA-authenticated recording proxy path when possible."""

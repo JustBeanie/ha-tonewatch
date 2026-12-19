@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from .api import ToneWatchCoordinator
 from .const import DOMAIN
 from .const import PLATFORMS as PLATFORM_NAMES
+from .services import async_register as async_register_services
 
 PLATFORMS: list[Platform] = [Platform(value) for value in PLATFORM_NAMES]
 
@@ -20,6 +21,7 @@ type ToneWatchConfigEntry = ConfigEntry[dict[str, object]]
 async def async_setup(hass: HomeAssistant, _config: dict[str, object]) -> bool:
     """Set up the integration domain."""
     hass.data.setdefault(DOMAIN, {})
+    async_register_services(hass)
     return True
 
 
