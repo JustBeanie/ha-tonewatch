@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -115,6 +115,26 @@ class ToneWatchMediaSource(MediaSource):
             offset += len(items)
         return result
 
+    async def _live_sources(self, coordinator: Any) -> list[dict[str, Any]]:
+        """Return sources whose live stream is enabled both globally and per source."""
+        try:
+            payload = await coordinator._async_api_json("GET", "/api/config")
+        except (aiohttp.ClientError, OSError, RuntimeError, TimeoutError) as err:
+            raise Unresolvable("ToneWatch live feeds are unavailable") from err
+        if not isinstance(payload, dict):
+            return []
+        live_stream = payload.get("live_stream")
+        if not isinstance(live_stream, dict) or not live_stream.get("enabled"):
+            return []
+        sources = payload.get("sources")
+        return [
+            source
+            for source in (sources if isinstance(sources, list) else [])
+            if isinstance(source, dict)
+            and source.get("id") not in (None, "")
+            and source.get("live_stream_enabled", True)
+        ]
+
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
         identifier = item.identifier.strip("/")
         if not identifier:
@@ -150,10 +170,7 @@ class ToneWatchMediaSource(MediaSource):
                     str(source.get("name", source["id"])),
                     "audio/mpeg",
                 )
-                for source in coordinator.latest_state.get("configured_sources", [])
-                if isinstance(source, dict)
-                and source.get("id")
-                and source.get("live_stream_enabled")
+                for source in await self._live_sources(coordinator)
             ]
             return result
         if section == "discovered" and len(parts) == 3:
@@ -242,6 +259,28 @@ class ToneWatchMediaSource(MediaSource):
                 return str(item.get("name", toneset_id))
         return str(toneset_id)
 
+    async def _check_live_source(self, coordinator: Any, source_id: str) -> None:
+        """Confirm the live stream is enabled without opening a listener or minting a URL.
+
+        ToneWatch answers HEAD on the stream path with 404 when the source is unknown or
+        its live stream is disabled, and with 200 otherwise.
+        """
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.head(
+                f"{coordinator.base_url}/api/sources/{quote(source_id, safe='')}/live.mp3",
+                headers={"Authorization": coordinator.authorization},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                status = response.status
+        except (aiohttp.ClientError, OSError, TimeoutError) as err:
+            _LOGGER.debug("ToneWatch live check failed: %s", type(err).__name__)
+            raise Unresolvable("ToneWatch live feed is unavailable") from err
+        if status == 404:
+            raise Unresolvable(f"Unknown or disabled ToneWatch live source: {source_id}")
+        if status >= 400:
+            raise Unresolvable(f"ToneWatch live feed is unavailable (HTTP {status})")
+
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         parts = item.identifier.split("/")
         if len(parts) < 3 or (not parts[2].isdigit() and parts[0] != "live"):
@@ -256,13 +295,10 @@ class ToneWatchMediaSource(MediaSource):
                 url=f"/api/tonewatch/clip/{parts[1]}/{parts[2]}", mime_type="audio/mpeg"
             )
         if parts[0] == "live" and len(parts) == 3:
-            payload = await coordinator._async_api_json(
-                "POST", f"/api/sources/{quote(parts[2])}/live-url?external=true"
-            )
-            if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
-                raise Unresolvable("ToneWatch live feed is unavailable")
+            await self._check_live_source(coordinator, parts[2])
             return PlayMedia(
-                url=urljoin(f"{coordinator.base_url}/", payload["url"]), mime_type="audio/mpeg"
+                url=f"/api/tonewatch/live/{parts[1]}/{quote(parts[2], safe='')}",
+                mime_type="audio/mpeg",
             )
         raise Unresolvable(f"Unknown ToneWatch media id: {item.identifier}")
 
@@ -344,11 +380,92 @@ class ToneWatchClipView(ToneWatchMediaView):
         return f"{coordinator.base_url}/api/discovered-tones/{recording_id}/clip"
 
 
+class ToneWatchLiveView(HomeAssistantView):
+    """Mint a signed live URL on the server and relay the stream through HA.
+
+    The signed URL is requested per playback and used only on this server. It is never
+    returned to the client, stored in state, or logged.
+    """
+
+    url = "/api/tonewatch/live/{entry_id}/{source_id}"
+    name = "api:tonewatch:live"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def _signed_url(self, coordinator: Any, source_id: str) -> str:
+        try:
+            issued = await coordinator._async_api_json(
+                "POST", f"/api/sources/{quote(source_id, safe='')}/live-url"
+            )
+        except aiohttp.ClientResponseError as err:
+            if err.status == 404:
+                raise web.HTTPNotFound from err
+            if err.status == 503:
+                raise web.HTTPServiceUnavailable from err
+            raise web.HTTPBadGateway from err
+        url = issued.get("url") if isinstance(issued, dict) else None
+        if not isinstance(url, str) or not url:
+            raise web.HTTPBadGateway
+        # The internal URL is a path on the ToneWatch API. Never follow it to another host.
+        upstream = urljoin(f"{coordinator.base_url}/", url)
+        if urlsplit(upstream).netloc != urlsplit(coordinator.base_url).netloc:
+            raise web.HTTPBadGateway
+        return upstream
+
+    async def get(self, request: web.Request, entry_id: str, source_id: str) -> web.StreamResponse:
+        if not request.get(KEY_AUTHENTICATED, False):
+            raise web.HTTPUnauthorized
+        coordinator = self.hass.data.get(DOMAIN, {}).get(entry_id)
+        if coordinator is None or not source_id:
+            raise web.HTTPNotFound
+        session = async_get_clientsession(self.hass)
+        try:
+            upstream_url = await self._signed_url(coordinator, source_id)
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=60)
+            async with session.get(upstream_url, timeout=timeout) as upstream:
+                try:
+                    if upstream.status == 404:
+                        raise web.HTTPNotFound
+                    if upstream.status == 503:
+                        raise web.HTTPServiceUnavailable
+                    if upstream.status >= 400:
+                        raise web.HTTPBadGateway
+                    response = web.StreamResponse(
+                        status=200,
+                        headers={
+                            "Content-Type": "audio/mpeg",
+                            "Cache-Control": "no-store",
+                            "Accept-Ranges": "none",
+                        },
+                    )
+                    await response.prepare(request)
+                    try:
+                        async for chunk in upstream.content.iter_any():
+                            await response.write(chunk)
+                    except ConnectionResetError:
+                        _LOGGER.debug("ToneWatch live client disconnected")
+                        return response
+                    await response.write_eof()
+                    return response
+                finally:
+                    # Close the connection rather than return it to the pool, so ToneWatch
+                    # releases its listener as soon as the player goes away.
+                    upstream.close()
+        except web.HTTPException:
+            raise
+        except (aiohttp.ClientError, OSError, RuntimeError, TimeoutError) as err:
+            # Only the exception type is logged; its text can include the signed URL.
+            _LOGGER.debug("ToneWatch live proxy upstream failed: %s", type(err).__name__)
+            raise web.HTTPBadGateway from err
+
+
 async def async_get_media_source(hass: HomeAssistant) -> ToneWatchMediaSource:
     """Return the ToneWatch media source and register its proxy view."""
     marker = f"{DOMAIN}_media_view_registered"
     if not hass.data.get(marker):
         hass.http.register_view(ToneWatchMediaView(hass))
         hass.http.register_view(ToneWatchClipView(hass))
+        hass.http.register_view(ToneWatchLiveView(hass))
         hass.data[marker] = True
     return ToneWatchMediaSource(hass)

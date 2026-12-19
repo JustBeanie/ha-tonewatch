@@ -1,8 +1,6 @@
 rules:
   # Bronze
-  action-setup:
-    status: exempt
-    comment: The integration provides entity controls, but no custom actions.
+  action-setup: done
   appropriate-polling: done
   brands:
     status: todo

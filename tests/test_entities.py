@@ -181,6 +181,10 @@ async def test_setup_creates_expected_entities_and_unloads(
             Platform.BUTTON,
         }
     }
+    event_state = _state_for(hass, registry, "event", "instance-1_event_ems")
+    assert "agency_id" not in event_state.attributes
+    assert "agency_name" not in event_state.attributes
+    assert "agency_kind" not in event_state.attributes
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.NOT_LOADED
@@ -214,6 +218,13 @@ async def test_push_events_update_entities_and_fire_bus(
                 "detected_at": "2026-01-01T01:02:03+00:00",
                 "test": False,
                 "drill": True,
+                "agency": {
+                    "id": "metro",
+                    "name": "Metro Fire",
+                    "kind": "fire",
+                    "lat": 40.0,
+                    "lon": -105.0,
+                },
             },
         }
     )
@@ -223,12 +234,26 @@ async def test_push_events_update_entities_and_fire_bus(
     call_active_state = _state_for(hass, registry, "binary_sensor", "instance-1_call_active")
     last_call_state = _state_for(hass, registry, "sensor", "instance-1_last_call")
     assert event_state.attributes["call_id"] == call_id
+    assert event_state.attributes["agency_id"] == "metro"
+    assert event_state.attributes["agency_name"] == "Metro Fire"
+    assert event_state.attributes["agency_kind"] == "fire"
     assert event_state.attributes["event_type"] == "pre_alert"
     datetime.fromisoformat(event_state.state)
     assert call_active_state.state == "on"
     assert last_call_state.attributes["source_id"] == "north"
     assert len(received) == 1
     assert received[0].data["call_id"] == call_id
+    assert received[0].data["agency_id"] == "metro"
+    assert received[0].data["agency_name"] == "Metro Fire"
+    assert received[0].data["agency_kind"] == "fire"
+    geo_entries = er.async_entries_for_config_entry(registry, entry.entry_id)
+    geo_entry = next(item for item in geo_entries if item.domain == "geo_location")
+    geo_state = hass.states.get(geo_entry.entity_id)
+    assert geo_state is not None
+    assert geo_state.attributes["source"] == DOMAIN
+    assert geo_state.attributes["agency_name"] == "Metro Fire"
+    assert geo_state.attributes["latitude"] == 40.0
+    assert geo_state.attributes["longitude"] == -105.0
 
     async def detail(_method: str, _path: str, **_kwargs: Any) -> Any:
         return {
@@ -245,6 +270,11 @@ async def test_push_events_update_entities_and_fire_bus(
         }
     )
     await hass.async_block_till_done()
+    await coordinator._handle_message(
+        {"type": "CallClosed", "data": {"call_id": call_id, "address": "123 Main St"}}
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(geo_entry.entity_id) is None
     event_state = _state_for(hass, registry, "event", "instance-1_event_ems")
     assert event_state.attributes["event_type"] == "recording_ready"
     datetime.fromisoformat(event_state.state)

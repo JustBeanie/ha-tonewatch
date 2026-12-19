@@ -1,0 +1,17 @@
+play_live:
+  fields:
+    source_id:
+      required: true
+      example: north
+      selector:
+        text:
+    media_player:
+      required: true
+      selector:
+        entity:
+          domain: media_player
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: tonewatch

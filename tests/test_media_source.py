@@ -163,10 +163,6 @@ async def test_media_source_live_and_discovered_clips(
     hass: Any, media_entry: MockConfigEntry, monkeypatch: Any
 ) -> None:
     coordinator = ToneWatchCoordinator(hass, media_entry)
-    coordinator.latest_state["configured_sources"] = [
-        {"id": "north", "name": "North", "live_stream_enabled": True},
-        {"id": "south", "name": "South", "live_stream_enabled": False},
-    ]
     requests: list[tuple[str, str]] = []
 
     async def fake_json(method: str, path: str, **_kwargs: Any) -> Any:
@@ -178,11 +174,32 @@ async def test_media_source_live_and_discovered_clips(
                     {"id": 8, "count": 1, "best_clip_recording_path": None},
                 ]
             }
-        if path.endswith("live-url?external=true"):
-            return {"url": "/api/sources/north/live.mp3?t=signed"}
+        if path == "/api/config":
+            return {
+                "live_stream": {"enabled": True},
+                "sources": [
+                    {"id": "north", "name": "North", "live_stream_enabled": True},
+                    {"id": "south", "name": "South", "live_stream_enabled": False},
+                ],
+            }
         raise AssertionError(path)
 
+    class Head:
+        status = 200
+
+        async def __aenter__(self) -> Head:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class Session:
+        def head(self, url: str, **_kwargs: Any) -> Head:
+            requests.append(("HEAD", url))
+            return Head()
+
     monkeypatch.setattr(coordinator, "_async_api_json", fake_json)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
     hass.data.setdefault(DOMAIN, {})[media_entry.entry_id] = coordinator
     source = media_source.ToneWatchMediaSource(hass)
     live = await source.async_browse_media(
@@ -192,7 +209,7 @@ async def test_media_source_live_and_discovered_clips(
     played = await source.async_resolve_media(
         MediaSourceItem(hass, DOMAIN, "live/media-entry/north", None)
     )
-    assert played.url == "http://tonewatch.local:8099/api/sources/north/live.mp3?t=signed"
+    assert played.url == "/api/tonewatch/live/media-entry/north"
     clips = await source.async_browse_media(
         MediaSourceItem(hass, DOMAIN, "instance/media-entry/discovered", None)
     )
@@ -201,7 +218,8 @@ async def test_media_source_live_and_discovered_clips(
         MediaSourceItem(hass, DOMAIN, "clip/media-entry/7", None)
     )
     assert clip.url == "/api/tonewatch/clip/media-entry/7"
-    assert ("POST", "/api/sources/north/live-url?external=true") in requests
+    assert ("HEAD", "http://tonewatch.local:8099/api/sources/north/live.mp3") in requests
+    assert not any(path.endswith("/live-url") for _method, path in requests)
 
 
 # HA's KEY_AUTHENTICATED is still a plain str; aiohttp 3.13+ warns on str request keys.

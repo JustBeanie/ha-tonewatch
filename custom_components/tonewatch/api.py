@@ -17,6 +17,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from .agency import agency_fields, agency_location
 from .const import (
     BASE_BACKOFF,
     DOMAIN,
@@ -78,6 +79,7 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
             "last_event": None,
             "by_type": {},
             "recording_events": {},
+            "active_calls": {},
         }
         self._connected = False
         self._disconnected_at: float | None = None
@@ -286,6 +288,11 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         was_disconnected = not self._connected and self._disconnected_at is not None
         self._connected = False
         self._disconnected_at = self._disconnected_at or time.monotonic()
+        if self.latest_state.get("active_calls"):
+            # CallClosed events can be missed while disconnected, so stop showing calls
+            # that can no longer be tracked.
+            self.latest_state["active_calls"] = {}
+            self.async_update_listeners()
         if not was_disconnected:
             if error is None:
                 _LOGGER.warning("ToneWatch WebSocket disconnected")
@@ -393,14 +400,19 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
                 key: data.get(key)
                 for key in ("call_id", "toneset_id", "source_id", "test", "drill")
             }
+            bus_data.update(agency_fields(data.get("agency")))
             bus_data["recording_url"] = recording_url(
                 self.base_url, data.get("recording_id") or data.get("path")
             )
             self.hass.bus.async_fire("tonewatch_detected", bus_data)
+            self._track_active_call(data)
         elif event_type == "RecordingReady":
             self.latest_state["last_call"] = {**self.latest_state.get("last_call", {}), **data}
         elif event_type == "CallClosed":
             self.latest_state["call_active"] = False
+            active_calls = self.latest_state.get("active_calls")
+            if isinstance(active_calls, dict):
+                active_calls.pop(str(data.get("call_id")), None)
         elif event_type == "FeedHealthChanged":
             health = self.latest_state.setdefault("health", {})
             if isinstance(health, dict) and data.get("source_id") is not None:
@@ -415,6 +427,28 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
                 last_call["cad_incident"] = data.get("incident")
         elif event_type == "ConfigChanged":
             self.hass.async_create_task(self._async_refresh_config())
+
+    def _track_active_call(self, data: dict[str, Any]) -> None:
+        """Remember an open call whose agency has coordinates, for geo_location entities."""
+        call_id = data.get("call_id")
+        location = agency_location(data.get("agency"))
+        if call_id in (None, "") or location is None:
+            return
+        active_calls = self.latest_state.setdefault("active_calls", {})
+        if not isinstance(active_calls, dict):
+            return
+        # A call can match several tone sets; the first agency with a location wins,
+        # matching how ToneWatch picks the location for its own alerts.
+        active_calls.setdefault(
+            str(call_id),
+            {
+                "call_id": str(call_id),
+                "source_id": data.get("source_id"),
+                "test": bool(data.get("test")),
+                "drill": bool(data.get("drill")),
+                **location,
+            },
+        )
 
     async def _async_refresh_config(self) -> None:
         """Refresh configured entities after a pushed configuration change."""
