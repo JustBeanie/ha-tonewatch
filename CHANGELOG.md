@@ -7,6 +7,10 @@
 - Add `agency_id`, `agency_name`, and `agency_kind` to the `tonewatch_detected` event and tone set event entities when a call has an agency.
 - Add a `geo_location` entity for each open call at the responding agency's own location, removed when the call closes.
 - Document how ToneWatch's Meshtastic target and Home Assistant's Meshtastic integration relate.
+- Add a **Call transcript** event entity and the `tonewatch_call_transcribed` bus event. Tone set event entities show the transcript of their latest call. Long transcripts are shortened in attributes to stay under the recorder's size limit; the bus event always has the full text. Transcripts are never logged.
+- Add an **Archived call** event entity and the `tonewatch_call_archived` bus event with per-target archive status, accumulated for each call and also shown on tone set event entities.
+- Label recordings moved to an archive target in the Media tab, and explain with a translated error when the archive cannot serve an offloaded recording.
+- Require ToneWatch 0.7.0 or newer. The version repair issue now appears below 0.7.0.
 
 ## 0.3.0
 

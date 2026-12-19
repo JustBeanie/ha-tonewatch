@@ -13,6 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from homeassistant.components.media_source import Unresolvable
 from homeassistant.components.media_source.models import MediaSourceItem
+from homeassistant.helpers import translation
 from homeassistant.helpers.http import KEY_AUTHENTICATED
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -355,3 +356,121 @@ async def test_media_proxy_maps_upstream_client_error(
     with pytest.raises(web.HTTPBadGateway) as raised:
         await view.get(request, media_entry.entry_id, "42")
     assert raised.value.status == 502
+
+
+async def test_c_media_browser_names_the_archive_of_an_offloaded_recording(
+    hass: Any, media_entry: MockConfigEntry, monkeypatch: Any
+) -> None:
+    coordinator = ToneWatchCoordinator(hass, media_entry)
+    call = {"id": "call-9", "started_at": "2026-12-01T10:00:00+00:00"}
+    detail = {
+        **call,
+        "tone_sets": [],
+        "recordings": [
+            {
+                "id": 50,
+                "format": "mp3",
+                "duration_s": 3,
+                "archived_target_id": "offsite",
+                "archived_at": "2026-12-01T11:00:00+00:00",
+            },
+            {
+                "id": 51,
+                "format": "mp3",
+                "duration_s": 4,
+                "archived_target_id": "gone",
+                "archived_at": "2026-12-01T11:00:00+00:00",
+            },
+            {"id": 52, "format": "mp3", "duration_s": 5, "archived_at": None},
+            {"id": 53, "format": "mp3", "duration_s": 6, "archived_at": "2026-12-01T11:00:00"},
+        ],
+        "archive": [
+            {"target_id": "gone", "target_name": None, "status": "done"},
+            {"target_id": "offsite", "target_name": "Offsite bucket", "status": "done"},
+        ],
+    }
+
+    async def fake_json(_method: str, path: str, **_kwargs: Any) -> Any:
+        if path.startswith("/api/calls/"):
+            return detail
+        return {"items": [call], "next_cursor": None}
+
+    monkeypatch.setattr(coordinator, "_async_api_json", fake_json)
+    hass.data.setdefault(DOMAIN, {})[media_entry.entry_id] = coordinator
+    source = media_source.ToneWatchMediaSource(hass)
+    day = await source.async_browse_media(
+        MediaSourceItem(hass, DOMAIN, "instance/media-entry/recordings/2026/12/01", None)
+    )
+    titles = [child.title for child in day.children or []]
+    assert titles[0].endswith(" · archived to Offsite bucket")
+    assert titles[1].endswith(" · archived to gone")
+    assert "archived" not in titles[2]
+    assert titles[3].endswith(" · archived to an archive target")
+    # Offloaded recordings still play through the same Home Assistant proxy.
+    resolved = await source.async_resolve_media(
+        MediaSourceItem(hass, DOMAIN, "recording/media-entry/50/mp3", None)
+    )
+    assert resolved.url == "/api/tonewatch/media/media-entry/50"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            {"detail": "archived to Offsite bucket; the archive could not serve it right now"},
+            "This recording was moved to the archive target Offsite bucket, and ToneWatch "
+            "could not fetch it from there right now",
+        ),
+        (
+            {"detail": "conflict"},
+            "This recording was moved to an archive target, and ToneWatch could not fetch "
+            "it from there right now",
+        ),
+        (
+            ValueError("not JSON"),
+            "This recording was moved to an archive target, and ToneWatch could not fetch "
+            "it from there right now",
+        ),
+    ],
+)
+async def test_c_media_proxy_explains_an_archived_recording(
+    hass: Any, media_entry: MockConfigEntry, monkeypatch: Any, body: Any, expected: str
+) -> None:
+    # The proxy runs only while the integration is loaded, with its translations cached.
+    hass.config.components.add(DOMAIN)
+    await translation.async_load_integrations(hass, {DOMAIN})
+    coordinator = ToneWatchCoordinator(hass, media_entry)
+    hass.data.setdefault(DOMAIN, {})[media_entry.entry_id] = coordinator
+
+    class Response:
+        status = 409
+
+        def __init__(self) -> None:
+            self.headers = {"Content-Type": "application/json"}
+
+        async def json(self, **_kwargs: Any) -> Any:
+            if isinstance(body, Exception):
+                raise body
+            return body
+
+        async def __aenter__(self) -> Response:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class Session:
+        def get(self, _url: str, **_kwargs: Any) -> Response:
+            return Response()
+
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    view = media_source.ToneWatchMediaView(hass)
+    request = make_mocked_request("GET", "/api/tonewatch/media/media-entry/50")
+    request[KEY_AUTHENTICATED] = True
+    with pytest.raises(web.HTTPConflict) as raised:
+        await view.get(request, media_entry.entry_id, "50")
+    assert raised.value.status == 409
+    assert raised.value.text is not None
+    assert raised.value.text.startswith(expected)
+    assert "recording_archived" not in raised.value.text
+    assert "fixture-token" not in raised.value.text

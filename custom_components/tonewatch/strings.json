@@ -2,7 +2,7 @@
   "issues": {
     "app_version_outdated": {
       "title": "ToneWatch app is too old",
-      "description": "ToneWatch {app_version} is older than the minimum supported version {minimum_version}. Update the ToneWatch app."
+      "description": "ToneWatch {app_version} is older than the minimum supported version {minimum_version}. Update the ToneWatch app. Older versions do not send call transcripts or archive status, and some entities stay empty until you update."
     },
     "websocket_disconnected": {
       "title": "ToneWatch connection is disconnected",
@@ -67,7 +67,9 @@
     "event": {
       "tone_set_event": {"name": "{name}"},
       "tone_discovered": {"name": "Discovered tone"},
-      "call_enriched": {"name": "CAD-enriched call"}
+      "call_enriched": {"name": "CAD-enriched call"},
+      "call_transcribed": {"name": "Call transcript"},
+      "call_archived": {"name": "Archived call"}
     },
     "switch": {"tone_set": {"name": "{name}"}},
     "button": {"tone_set_test": {"name": "Test {name}"}},
@@ -102,6 +104,12 @@
     },
     "instance_ambiguous": {
       "message": "More than one ToneWatch instance has source {source_id}. Choose the instance."
+    },
+    "recording_archived_target_unavailable": {
+      "message": "This recording was moved to the archive target {target}, and ToneWatch could not fetch it from there right now. Try again later or check the archive target in ToneWatch."
+    },
+    "recording_archived_unavailable": {
+      "message": "This recording was moved to an archive target, and ToneWatch could not fetch it from there right now. Try again later or check the archive targets in ToneWatch."
     }
   }
 }
