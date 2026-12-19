@@ -8,17 +8,24 @@ from typing import Any
 
 import aiohttp
 import pytest
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from multidict import CIMultiDict, CIMultiDictProxy
 from pytest_homeassistant.common import MockConfigEntry
+from yarl import URL
 
 from custom_components.tonewatch import api
-from custom_components.tonewatch.const import DOMAIN
+from custom_components.tonewatch.const import DOMAIN, MAX_TRACKED_CALLS
 
 
 class FakeWebSocket:
-    def __init__(self, messages: list[dict[str, object]]) -> None:
+    def __init__(
+        self, messages: list[dict[str, object] | str], close_code: int | None = None
+    ) -> None:
         self.messages = messages
         self.sent: list[dict[str, object]] = []
+        # A close code means the server closed the socket cleanly after the messages.
+        self.close_code = close_code
 
     async def send_json(self, value: dict[str, object]) -> None:
         self.sent.append(value)
@@ -29,7 +36,10 @@ class FakeWebSocket:
     async def __anext__(self) -> aiohttp.WSMessage:
         if self.messages:
             value = self.messages.pop(0)
-            return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, str(value).replace("'", '"'), None)
+            text = value if isinstance(value, str) else str(value).replace("'", '"')
+            return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, text, None)
+        if self.close_code is not None:
+            raise StopAsyncIteration
         raise aiohttp.ClientConnectionError("disconnected")
 
 
@@ -73,7 +83,7 @@ async def test_websocket_auth_event_update_and_reconnect(hass: Any, monkeypatch:
         if len(sleeps) == 3:
             coordinator._stopped.set()
 
-    monkeypatch.setattr(api, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(api, "async_get_clientsession", lambda _hass, **_kwargs: session)
     coordinator = api.ToneWatchCoordinator(hass, entry, sleep=fake_sleep, random_fn=lambda: 0)
 
     async def initial_fetch() -> None:
@@ -104,7 +114,7 @@ async def test_clean_unload_cancels_pending_connection(hass: Any, monkeypatch: A
     async def wait_forever(_delay: float) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(api, "async_get_clientsession", lambda _hass: FakeSession())
+    monkeypatch.setattr(api, "async_get_clientsession", lambda _hass, **_kwargs: FakeSession())
     coordinator = api.ToneWatchCoordinator(hass, entry, sleep=wait_forever)
 
     async def initial_fetch() -> None:
@@ -260,3 +270,147 @@ async def test_disconnect_and_reconnect_are_logged_once(hass: Any, caplog: Any) 
         sum(message.startswith("ToneWatch WebSocket disconnected") for message in caplog.messages)
         == 1
     )
+
+
+def _entry(hass: Any | None = None) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={"host": "tonewatch.local", "port": 8099, "api_token": "secret"},
+    )
+    if hass is not None:
+        entry.add_to_hass(hass)
+    return entry
+
+
+def _handshake_error(status: int) -> aiohttp.WSServerHandshakeError:
+    url = URL("ws://tonewatch.local:8099/api/ws")
+    info = aiohttp.RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+    return aiohttp.WSServerHandshakeError(info, (), status=status)
+
+
+class ScriptedSession:
+    """Session whose connections follow a script of websockets or handshake errors."""
+
+    def __init__(self, script: list[FakeWebSocket | Exception]) -> None:
+        self.script = script
+        self.calls = 0
+
+    def ws_connect(self, _url: str, **_kwargs: object) -> FakeSocketContext:
+        self.calls += 1
+        step = self.script.pop(0) if self.script else FakeWebSocket([])
+        if isinstance(step, Exception):
+            raise step
+        return FakeSocketContext(step)
+
+
+async def _run(
+    hass: Any,
+    monkeypatch: Any,
+    entry: MockConfigEntry,
+    session: ScriptedSession,
+    *,
+    monotonic: Any = None,
+) -> tuple[api.ToneWatchCoordinator, list[float]]:
+    sleeps: list[float] = []
+    coordinator: api.ToneWatchCoordinator | None = None
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        assert coordinator is not None
+        if len(sleeps) >= 3:
+            coordinator._stopped.set()
+
+    async def no_refresh() -> None:
+        return None
+
+    monkeypatch.setattr(api, "async_get_clientsession", lambda _hass, **_kwargs: session)
+    extra = {"monotonic": monotonic} if monotonic is not None else {}
+    coordinator = api.ToneWatchCoordinator(
+        hass, entry, sleep=fake_sleep, random_fn=lambda: 1, **extra
+    )
+    coordinator._async_refresh_config = no_refresh
+    await coordinator._run()
+    await hass.async_block_till_done()
+    return coordinator, sleeps
+
+
+async def test_malformed_ws_frame_does_not_kill_push_task(
+    hass: Any, monkeypatch: Any, caplog: Any
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="custom_components.tonewatch.api")
+    body = "fixture-frame {not json at 12 Example Lane"
+    session = ScriptedSession([FakeWebSocket([body, {"type": "ToneDetected", "data": {"id": 2}}])])
+    coordinator, sleeps = await _run(hass, monkeypatch, _entry(), session)
+    # The bad frame was skipped, the next frame was handled, and the loop reconnected.
+    assert coordinator.latest_state["last_event"] == {"type": "ToneDetected", "data": {"id": 2}}
+    assert sleeps == [1.0, 2.0, 4.0]
+    assert "Skipped a ToneWatch WebSocket frame that is not valid JSON" in caplog.messages
+    assert "Example Lane" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        _handshake_error(401),
+        _handshake_error(403),
+        FakeWebSocket([], close_code=4401),
+        FakeWebSocket([], close_code=4403),
+    ],
+    ids=["http-401", "http-403", "close-4401", "close-4403"],
+)
+async def test_ws_auth_rejection_starts_reauth_and_stops_retrying(
+    hass: Any, monkeypatch: Any, rejection: FakeWebSocket | Exception
+) -> None:
+    entry = _entry(hass)
+    session = ScriptedSession([rejection])
+    coordinator, sleeps = await _run(hass, monkeypatch, entry, session)
+    assert session.calls == 1
+    assert sleeps == []
+    assert coordinator.connection_state == "disconnected"
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+    flows = list(entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
+    assert len(flows) == 1
+    assert flows[0]["step_id"] == "reauth_confirm"
+
+
+async def test_other_handshake_failures_keep_retrying(hass: Any, monkeypatch: Any) -> None:
+    entry = _entry(hass)
+    error = _handshake_error(502)
+    session = ScriptedSession([error, error, error])
+    _, sleeps = await _run(hass, monkeypatch, entry, session)
+    assert session.calls == 3
+    assert sleeps == [1.0, 2.0, 4.0]
+    assert not list(entry.async_get_active_flows(hass, {SOURCE_REAUTH}))
+
+
+async def test_backoff_resets_after_a_healthy_session(hass: Any, monkeypatch: Any) -> None:
+    now = [0.0]
+
+    def monotonic() -> float:
+        # Each session seems to last two minutes.
+        now[0] += 120
+        return now[0]
+
+    session = ScriptedSession([FakeWebSocket([]) for _ in range(3)])
+    _, sleeps = await _run(hass, monkeypatch, _entry(), session, monotonic=monotonic)
+    assert sleeps == [1.0, 1.0, 1.0]
+
+
+async def test_backoff_grows_while_sessions_drop_at_once(hass: Any, monkeypatch: Any) -> None:
+    session = ScriptedSession([FakeWebSocket([]) for _ in range(3)])
+    _, sleeps = await _run(hass, monkeypatch, _entry(), session, monotonic=lambda: 5.0)
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+async def test_active_calls_are_capped(hass: Any) -> None:
+    coordinator = api.ToneWatchCoordinator(hass, _entry())
+    agency = {"id": "fire", "name": "Fire", "lat": 40.0, "lon": -105.0}
+    for number in range(MAX_TRACKED_CALLS + 5):
+        coordinator._apply_event(
+            {"type": "ToneDetected", "data": {"call_id": f"call-{number}", "agency": agency}}
+        )
+    active = coordinator.latest_state["active_calls"]
+    assert len(active) == MAX_TRACKED_CALLS
+    assert "call-0" not in active
+    assert f"call-{MAX_TRACKED_CALLS + 4}" in active

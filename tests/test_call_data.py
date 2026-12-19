@@ -5,11 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from datetime import timedelta
 from typing import Any
 
 import pytest
+from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.recorder.common import async_wait_recording_done
 
 from custom_components.tonewatch import api
 from custom_components.tonewatch.call_data import ELLIPSIS, truncate_for_attribute
@@ -315,3 +319,39 @@ async def test_b_archive_without_target_is_ignored_and_calls_are_bounded(
     assert len(archives) == len(transcripts) == MAX_TRACKED_CALLS
     assert "call-0" not in archives
     assert f"call-{MAX_TRACKED_CALLS + 4}" in transcripts
+
+
+def _unrecorded(state: Any) -> frozenset[str]:
+    """Return the attributes Home Assistant tells the recorder to leave out."""
+    assert state.state_info is not None
+    return frozenset(state.state_info["unrecorded_attributes"])
+
+
+async def test_a_transcript_attributes_are_not_recorded(
+    recorder_mock: Any, hass: Any, entry: MockConfigEntry, monkeypatch: Any
+) -> None:
+    """Transcripts can contain names and addresses, so they stay out of history."""
+    coordinator = await _setup(hass, entry, monkeypatch)
+    await _detect(coordinator, CALL_A)
+    await coordinator._handle_message(_transcribed(CALL_A, f"Respond to {PERSONAL_PHRASE}."))
+    await hass.async_block_till_done()
+    activity = _state(hass, "event", "call-data-instance_activity_call_transcribed")
+    tone_set = _state(hass, "event", "call-data-instance_event_ems")
+    for state in (activity, tone_set):
+        assert PERSONAL_PHRASE in state.attributes["transcript"]
+        assert "transcript" in _unrecorded(state)
+        assert "transcript_truncated" not in _unrecorded(state)
+    await async_wait_recording_done(hass)
+    history = await recorder_mock.async_add_executor_job(
+        state_changes_during_period,
+        hass,
+        dt_util.utcnow() - timedelta(hours=1),
+        None,
+        activity.entity_id,
+    )
+    recorded = history[activity.entity_id]
+    assert recorded
+    for state in recorded:
+        assert "transcript" not in state.attributes
+        assert PERSONAL_PHRASE not in json.dumps(dict(state.attributes))
+    assert recorded[-1].attributes["call_id"] == CALL_A

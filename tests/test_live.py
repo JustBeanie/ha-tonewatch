@@ -154,7 +154,7 @@ async def test_a_live_folder_lists_enabled_sources_and_resolves_to_proxy(
     minter = Minter()
     _coordinator(hass, entry, minter)
     session = Session()
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
     source = media_source.ToneWatchMediaSource(hass)
 
     instance = await source.async_browse_media(
@@ -241,7 +241,7 @@ async def test_a_live_folder_reports_unreachable_app(hass: Any, entry: MockConfi
 
 async def _http(hass: Any, monkeypatch: pytest.MonkeyPatch, session: Session) -> None:
     assert await async_setup_component(hass, "http", {})
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
     await media_source.async_get_media_source(hass)
 
 
@@ -460,7 +460,7 @@ async def test_b_proxy_closes_upstream_without_handler_cancellation(
         monkeypatch.setattr(web.StreamResponse, "write", write)
 
     session.fixed = upstream
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
     view = media_source.ToneWatchLiveView(hass)
     request = make_mocked_request("GET", "/api/tonewatch/live/live-entry/north")
     request[KEY_AUTHENTICATED] = True
@@ -468,3 +468,98 @@ async def test_b_proxy_closes_upstream_without_handler_cancellation(
     assert response.status == 200
     assert upstream.closed.is_set()
     assert len(minter.issued) == 1
+
+
+BAD_SOURCE_IDS = [
+    "..",
+    ".",
+    "North",
+    "north/..",
+    "north%2F..",
+    "-north",
+    "north-",
+    "n\u00f6rth",
+    "",
+]
+
+
+@pytest.mark.parametrize("source_id", BAD_SOURCE_IDS)
+async def test_live_proxy_rejects_dot_segment_source_ids(
+    hass: Any, entry: MockConfigEntry, monkeypatch: pytest.MonkeyPatch, source_id: str
+) -> None:
+    """A source id that is not a slug never reaches the minting request."""
+    minter = Minter()
+    _coordinator(hass, entry, minter)
+    session = Session()
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
+    view = media_source.ToneWatchLiveView(hass)
+    request = make_mocked_request("GET", "/api/tonewatch/live/live-entry/x")
+    request[KEY_AUTHENTICATED] = True
+    with pytest.raises(web.HTTPNotFound):
+        await view.get(request, entry.entry_id, source_id)
+    assert minter.issued == []
+    assert session.get_calls == []
+
+
+@pytest.mark.parametrize("source_id", BAD_SOURCE_IDS)
+async def test_live_media_rejects_source_ids_that_are_not_slugs(
+    hass: Any, entry: MockConfigEntry, monkeypatch: pytest.MonkeyPatch, source_id: str
+) -> None:
+    _coordinator(hass, entry, Minter())
+    session = Session()
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
+    with pytest.raises(Unresolvable):
+        await media_source.ToneWatchMediaSource(hass).async_resolve_media(
+            MediaSourceItem(hass, DOMAIN, f"live/live-entry/{source_id}", None)
+        )
+    assert session.head_calls == []
+
+
+async def test_live_folder_skips_sources_whose_ids_are_not_slugs(
+    hass: Any, entry: MockConfigEntry
+) -> None:
+    coordinator = api.ToneWatchCoordinator(hass, entry)
+
+    async def config(_method: str, _path: str, **_kwargs: Any) -> Any:
+        return {
+            "live_stream": {"enabled": True},
+            "sources": [{"id": "north"}, {"id": ".."}, {"id": "Upper"}, {"id": 7}],
+        }
+
+    coordinator._async_api_json = config
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    live = await media_source.ToneWatchMediaSource(hass).async_browse_media(
+        MediaSourceItem(hass, DOMAIN, "instance/live-entry/live", None)
+    )
+    assert [child.identifier for child in live.children or []] == ["live/live-entry/north"]
+
+
+async def test_live_requests_follow_the_verify_ssl_setting(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="tls-entry",
+        version=2,
+        data={
+            "host": "tonewatch.local",
+            "port": 8443,
+            "api_token": TOKEN,
+            "ssl": True,
+            "verify_ssl": False,
+        },
+    )
+    _coordinator(hass, entry, Minter())
+    session = Session()
+    verify: list[bool] = []
+
+    def get_session(_hass: Any, *, verify_ssl: bool = True) -> Session:
+        verify.append(verify_ssl)
+        return session
+
+    monkeypatch.setattr(media_source, "async_get_clientsession", get_session)
+    await media_source.ToneWatchMediaSource(hass).async_resolve_media(
+        MediaSourceItem(hass, DOMAIN, "live/tls-entry/north", None)
+    )
+    assert session.head_calls[0][0] == "https://tonewatch.local:8443/api/sources/north/live.mp3"
+    assert verify == [False]
