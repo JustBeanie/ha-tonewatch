@@ -18,11 +18,15 @@ You need Home Assistant **2026.2 or newer**, ToneWatch **0.7.0 or newer**, and a
 1. In HACS, add `https://github.com/JustBeanie/ha-tonewatch` as a **custom integration repository**.
 2. Install **ToneWatch** and restart Home Assistant.
 3. Open **Settings → Devices & services → Add integration → ToneWatch**.
-4. Enter the ToneWatch host, API port, and token. A discovered local instance or Home Assistant App can also start the setup flow; confirm it with the token.
+4. Enter the ToneWatch host, API port, and token, and choose whether to use HTTPS. A discovered local instance or Home Assistant App can also start the setup flow; confirm it with the token.
 
-The integration validates the token before saving. If it expires, Home Assistant offers reauthentication. For the ToneWatch application itself, see the [app repository](https://github.com/JustBeanie/tonewatch) or [Home Assistant App repository](https://github.com/JustBeanie/ha-addons).
+The integration validates the token before saving. If ToneWatch later rejects the token, Home Assistant stops reconnecting and offers reauthentication; the connection starts again once you enter a new token. For the ToneWatch application itself, see the [app repository](https://github.com/JustBeanie/tonewatch) or [Home Assistant App repository](https://github.com/JustBeanie/ha-addons).
 
-To change the host, port, or token later, open **Settings → Devices & services → ToneWatch → Reconfigure**. Zeroconf rediscovery also updates the address of an instance with the same stable ID.
+To change the host, port, encryption, or token later, open **Settings → Devices & services → ToneWatch → Reconfigure**. A configured instance is never moved to a new address because of a network announcement: anyone on the LAN can announce an instance's ID, and moving the entry would send its API token to that host. If ToneWatch moves, use **Reconfigure**. The Home Assistant App is the exception, because its address comes from the Supervisor rather than the network, so it follows the App when its internal address changes.
+
+### Encrypted connection
+
+With **Use HTTPS** off, the integration talks to ToneWatch over plain HTTP and WebSocket, so the API token and live audio cross the network unencrypted. That is fine for the Home Assistant App, which uses the Supervisor's internal network, but on a shared LAN serve ToneWatch over TLS, for example behind a reverse proxy, and turn **Use HTTPS** on. The integration then uses HTTPS and secure WebSocket (WSS) for every request. **Verify the TLS certificate** is on by default and uses Home Assistant's certificate store; turn it off only for a self-signed certificate on a network you trust. Entries created before these settings existed keep using plain HTTP until you turn HTTPS on with **Reconfigure**.
 
 ## What appears in Home Assistant
 
@@ -58,11 +62,17 @@ data:
 
 ### Transcripts and archive status
 
-When ToneWatch transcribes a call, the **Call transcript** event entity fires `call_transcribed`, and the tone set's event entity shows the transcript for its latest call. Both carry the text in a `transcript` attribute together with `call_id`, `engine`, `model`, `language`, and `created_at`. Home Assistant's recorder refuses large attributes, so a long transcript is shortened in attributes, ends with `…`, and sets `transcript_truncated` to `true`. The full text is always in the `tonewatch_call_transcribed` bus event, in its `text` field, along with `call_id`, `engine`, `model`, `language`, `created_at`, `source_id`, `test`, and `drill`. Transcripts can contain names, addresses, and medical details: the integration never writes them to the log, but they are stored in the recorder history of these entities, so exclude the entities from the recorder if that matters to you.
+When ToneWatch transcribes a call, the **Call transcript** event entity fires `call_transcribed`, and the tone set's event entity shows the transcript for its latest call. Both carry the text in a `transcript` attribute together with `call_id`, `engine`, `model`, `language`, and `created_at`. Home Assistant's recorder refuses large attributes, so a long transcript is shortened in attributes, ends with `…`, and sets `transcript_truncated` to `true`. The full text is always in the `tonewatch_call_transcribed` bus event, in its `text` field, along with `call_id`, `engine`, `model`, `language`, `created_at`, `source_id`, `test`, and `drill`. Transcripts can contain names, addresses, and medical details. The integration never writes them to the log, and the `transcript` attribute is never written to Home Assistant's recorder history. The recorder does store bus events, including the full text of `tonewatch_call_transcribed`; to keep transcripts out of history entirely, add that event type to the recorder's `exclude: event_types`.
 
 When ToneWatch uploads a call to an archive target and verifies it, the **Archived call** event entity fires `call_archived` with `call_id`, `target_id`, `target_name`, `target_type`, `object_key`, `bytes_uploaded`, `retention`, and `archived_at`. Its `archive` attribute lists every target the call has reached so far, and the tone set's event entity carries the same `archive` list for its latest call. The `tonewatch_call_archived` bus event has the same fields. Transcripts and archive status are kept for the 50 most recent calls.
 
 In the Media tab, a recording that ToneWatch has moved off local storage is labeled "archived to" its target. It still plays through the same proxy, because ToneWatch fetches it from the archive. If the archive cannot serve it at that moment, the proxy answers with HTTP 409 and a message that names the archive target, so playback fails instead of hanging.
+
+### CAD incident details
+
+When ToneWatch matches a call to a CAD incident, the **CAD-enriched call** event entity fires `call_enriched` with `call_id`, `feed_id`, `incident_id`, and an `incident` attribute. By default `incident` holds only fields that identify and classify the incident without placing it: `feed_id`, `incident_id`, `agency`, `type`, `municipality`, and `received_at`. Any other field ToneWatch sends, such as the address, cross streets, or narrative text, is left out.
+
+If an automation needs the location, open **Settings → Devices & services → ToneWatch → Configure** and turn on **Include incident address and cross streets**. `incident` then also carries `address_clean` and `cross_streets`. Whichever you choose, the `incident` attribute is never written to Home Assistant's recorder history, so CAD details do not outlive ToneWatch's own CAD retention there. The entity's other attributes, such as `call_id`, `feed_id`, and `incident_id`, are recorded as usual.
 
 ### Agency data and map entities
 
@@ -139,7 +149,8 @@ Keep the message short (Meshtastic allows 200 bytes) and never put a recording o
 
 | Symptom | Check |
 | --- | --- |
-| Setup cannot connect | Confirm host, port, and that Home Assistant can reach ToneWatch's `/api/devices` endpoint. |
+| Setup cannot connect | Confirm host, port, and that Home Assistant can reach ToneWatch's `/api/devices` endpoint. With **Use HTTPS** on, ToneWatch must be served over TLS on that port, and its certificate must be valid for the host unless certificate verification is off. |
+| ToneWatch moved to a new address | Use **Reconfigure** to enter the new host or port. Network rediscovery does not move a configured instance. |
 | Invalid token | Create a current ToneWatch API token and complete the reauthentication flow. |
 | Entities unavailable | Check the ToneWatch app, network, integration diagnostics, and any Home Assistant repair issue. |
 | Media folder empty | Check the selected instance and whether ToneWatch has stored calls or discovered-tone evidence clips. |

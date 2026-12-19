@@ -29,7 +29,30 @@ ARCHIVE_FIELDS = (
     "retention",
     "archived_at",
 )
+# Fields of a CAD incident that Home Assistant publishes by default. They identify and
+# classify the incident without placing it: no address, cross streets, or narrative.
+INCIDENT_FIELDS = (
+    "feed_id",
+    "incident_id",
+    "agency",
+    "type",
+    "municipality",
+    "received_at",
+)
+# Fields that locate the incident. They are published only when the user opts in.
+INCIDENT_ADDRESS_FIELDS = ("address_clean", "cross_streets")
 ELLIPSIS = "…"
+
+
+def incident_fields(incident: Any, *, include_address: bool = False) -> dict[str, Any] | None:
+    """Return the allowlisted fields of a CAD incident, or None when there is none.
+
+    Any field ToneWatch adds later stays out until it is added here on purpose.
+    """
+    if not isinstance(incident, dict):
+        return None
+    keys = INCIDENT_FIELDS + (INCIDENT_ADDRESS_FIELDS if include_address else ())
+    return {key: incident[key] for key in keys if key in incident}
 
 
 def transcript_fields(data: dict[str, Any]) -> dict[str, Any]:

@@ -17,13 +17,27 @@
         "data": {
           "host": "Host",
           "port": "Port",
-          "api_token": "API token"
+          "api_token": "API token",
+          "ssl": "Use HTTPS",
+          "verify_ssl": "Verify the TLS certificate"
+        },
+        "data_description": {
+          "ssl": "Connect with HTTPS and WSS, so the API token and audio are encrypted on the network. ToneWatch must be served over TLS, for example behind a reverse proxy.",
+          "verify_ssl": "Turn off only for a self-signed certificate on a network you trust."
         }
       },
       "zeroconf_confirm": {
         "title": "Confirm ToneWatch",
         "description": "Enter the API token for the discovered ToneWatch instance.",
-        "data": {"api_token": "API token"}
+        "data": {
+          "api_token": "API token",
+          "ssl": "Use HTTPS",
+          "verify_ssl": "Verify the TLS certificate"
+        },
+        "data_description": {
+          "ssl": "Connect with HTTPS and WSS, so the API token and audio are encrypted on the network. ToneWatch must be served over TLS, for example behind a reverse proxy.",
+          "verify_ssl": "Turn off only for a self-signed certificate on a network you trust."
+        }
       },
       "hassio_confirm": {
         "title": "Confirm ToneWatch add-on",
@@ -37,8 +51,18 @@
       },
       "reconfigure": {
         "title": "Reconfigure ToneWatch",
-        "description": "Update the host or port. Leave the API token blank to keep the current token.",
-        "data": {"host": "Host", "port": "Port", "api_token": "API token"}
+        "description": "Update the host, port, or encryption. Leave the API token blank to keep the current token.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "api_token": "API token",
+          "ssl": "Use HTTPS",
+          "verify_ssl": "Verify the TLS certificate"
+        },
+        "data_description": {
+          "ssl": "Connect with HTTPS and WSS, so the API token and audio are encrypted on the network. ToneWatch must be served over TLS, for example behind a reverse proxy.",
+          "verify_ssl": "Turn off only for a self-signed certificate on a network you trust."
+        }
       }
     },
     "error": {
@@ -49,6 +73,20 @@
       "already_configured": "This ToneWatch instance is already configured.",
       "reauth_successful": "Reauthentication successful.",
       "reconfigure_successful": "ToneWatch connection updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "ToneWatch privacy",
+        "description": "Choose what CAD incident details Home Assistant receives. Incident details are never written to Home Assistant's history, whichever you choose.",
+        "data": {
+          "include_incident_address": "Include incident address and cross streets"
+        },
+        "data_description": {
+          "include_incident_address": "Adds the address and cross streets to the incident on CAD-enriched call events. Leave this off unless an automation needs them."
+        }
+      }
     }
   },
   "entity": {

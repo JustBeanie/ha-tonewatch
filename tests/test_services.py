@@ -82,7 +82,7 @@ async def test_c_play_live_plays_the_proxied_url(
     hass: Any, played: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _add(hass, "service-entry", ["north"])
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     await _play(hass, "north")
     assert len(played) == 1
     assert played[0]["entity_id"] == "media_player.den"
@@ -104,7 +104,7 @@ async def test_c_play_live_raises_for_unknown_disabled_and_upstream_failure(
     _add(hass, "service-entry", ["north", "disabled"])
     session = Session()
     session.fail = failure == "upstream"
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
     source_id = {"unknown": "unknown", "disabled": "disabled", "upstream": "north"}[failure]
     with pytest.raises(HomeAssistantError) as raised:
         await _play(hass, source_id)
@@ -117,7 +117,7 @@ async def test_c_play_live_picks_the_instance_that_owns_the_source(
 ) -> None:
     _add(hass, "first", ["north", "shared"])
     _add(hass, "second", ["south", "shared"])
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: Session())
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: Session())
     await _play(hass, "north")
     assert urlsplit(played[-1]["media_content_id"]).path == "/api/tonewatch/live/first/north"
     with pytest.raises(ServiceValidationError) as raised:
@@ -131,7 +131,7 @@ async def test_c_play_live_picks_the_instance_that_owns_the_source(
     assert raised.value.translation_key == "instance_not_loaded"
     session = Session()
     session.statuses["shared"] = 200
-    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass: session)
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
     await _play(hass, "shared", config_entry_id="second")
     assert urlsplit(played[-1]["media_content_id"]).path == "/api/tonewatch/live/second/shared"
 
@@ -148,4 +148,16 @@ async def test_c_play_live_validates_media_player_and_registers_once(
             {"source_id": "north", "media_player": "light.kitchen"},
             blocking=True,
         )
+    assert played == []
+
+
+@pytest.mark.parametrize("source_id", ["..", ".", "North", "north/..", "-north"])
+async def test_play_live_rejects_source_ids_that_are_not_slugs(
+    hass: Any, played: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, source_id: str
+) -> None:
+    _add(hass, "service-entry", ["north"])
+    session = Session()
+    monkeypatch.setattr(media_source, "async_get_clientsession", lambda _hass, **_kwargs: session)
+    with pytest.raises(vol.Invalid):
+        await _play(hass, source_id)
     assert played == []

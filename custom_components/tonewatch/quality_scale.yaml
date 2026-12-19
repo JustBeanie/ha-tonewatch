@@ -45,7 +45,9 @@ rules:
   devices: done
   diagnostics: done
   discovery: done
-  discovery-update-info: done
+  discovery-update-info:
+    status: done
+    comment: Supervisor discovery updates the App's address. Zeroconf announcements can come from any LAN host, so they never move a configured entry; users move it with Reconfigure.
   docs-data-update: done
   docs-examples: done
   docs-known-limitations: done

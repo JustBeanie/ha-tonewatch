@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
-from .const import DOMAIN
+from .const import DOMAIN, SOURCE_ID_PATTERN
 from .media_source import ToneWatchMediaSource
 
 SERVICE_PLAY_LIVE = "play_live"
@@ -23,7 +23,8 @@ ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 # probatio at runtime; Any keeps one definition valid on every supported version.
 PLAY_LIVE_SCHEMA: Any = vol.Schema(
     {
-        vol.Required(ATTR_SOURCE_ID): vol.All(cv.string, vol.Length(min=1)),
+        # Source ids become a path segment of ToneWatch API requests.
+        vol.Required(ATTR_SOURCE_ID): vol.All(cv.string, vol.Match(SOURCE_ID_PATTERN)),
         vol.Required(ATTR_MEDIA_PLAYER): cv.entity_domain("media_player"),
         vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
     }

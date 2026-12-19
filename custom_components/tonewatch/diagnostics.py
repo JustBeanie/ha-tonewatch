@@ -11,12 +11,15 @@ from homeassistant.helpers.redact import async_redact_data
 from .const import DOMAIN
 
 _REDACT = {
+    "api_key",
     "api_token",
     "api_password",
+    "authorization",
     "password",
     "live_secret",
     "live_stream_secret",
     "secret",
+    "token",
     "ui_password",
 }
 
