@@ -18,31 +18,34 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .agency import agency_fields, agency_location
-from .call_data import archive_fields, transcript_fields
+from .call_data import archive_fields, incident_fields, transcript_fields
 from .const import (
     BASE_BACKOFF,
+    CONF_INCLUDE_INCIDENT_ADDRESS,
+    CONF_SSL,
+    CONF_VERIFY_SSL,
+    DEFAULT_SSL,
+    DEFAULT_VERIFY_SSL,
     DOMAIN,
     EVENT_CALL_ARCHIVED,
     EVENT_CALL_TRANSCRIBED,
     EVENT_TOPICS,
+    HEALTHY_SESSION_SECONDS,
     MAX_BACKOFF,
     MAX_TRACKED_CALLS,
+    WS_AUTH_CLOSE_CODES,
     WS_PATH,
 )
 from .repairs import async_update_repairs
-from .urls import recording_url
+from .urls import api_origin, recording_url
 
 _LOGGER = logging.getLogger(__name__)
 
 type Sleep = Callable[[float], Awaitable[None]]
 type Random = Callable[[], float]
+type Clock = Callable[[], float]
 type EventData = dict[str, Any]
-
-
-def _base_url(host: str, port: int) -> str:
-    """Return the HTTP origin used by the API client."""
-    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    return f"http://{formatted_host}:{port}"
+AUTH_REJECTED_STATUSES = frozenset({401, 403})
 
 
 def _websocket_url(base_url: str) -> str:
@@ -63,6 +66,7 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         sleep: Sleep = asyncio.sleep,
         health_sleep: Sleep = asyncio.sleep,
         random_fn: Random = random.random,
+        monotonic: Clock = time.monotonic,
     ) -> None:
         super().__init__(
             hass,
@@ -75,6 +79,7 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         self._sleep = sleep
         self._health_sleep = health_sleep
         self._random = random_fn
+        self._monotonic = monotonic
         self._task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
         self._stopped = asyncio.Event()
@@ -116,8 +121,7 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         self, method: str, path: str, *, json: dict[str, Any] | None = None
     ) -> Any:
         """Make an authenticated API request without exposing credentials."""
-        session = async_get_clientsession(self.hass)
-        async with session.request(
+        async with self.session.request(
             method,
             f"{self.base_url}{path}",
             headers={"Authorization": self.authorization},
@@ -206,9 +210,29 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         return self.latest_state
 
     @property
+    def ssl(self) -> bool:
+        """Return whether the connection to ToneWatch uses HTTPS and WSS."""
+        return bool(self.entry.data.get(CONF_SSL, DEFAULT_SSL))
+
+    @property
+    def verify_ssl(self) -> bool:
+        """Return whether the ToneWatch certificate is verified."""
+        return bool(self.entry.data.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL))
+
+    @property
+    def include_incident_address(self) -> bool:
+        """Return whether CAD incident addresses are published to Home Assistant."""
+        return bool(self.entry.options.get(CONF_INCLUDE_INCIDENT_ADDRESS, False))
+
+    @property
+    def session(self) -> aiohttp.ClientSession:
+        """Return Home Assistant's shared session with the configured certificate checks."""
+        return async_get_clientsession(self.hass, verify_ssl=self.verify_ssl)
+
+    @property
     def base_url(self) -> str:
         """Return the configured API origin."""
-        return _base_url(str(self.entry.data["host"]), int(self.entry.data["port"]))
+        return api_origin(str(self.entry.data["host"]), int(self.entry.data["port"]), ssl=self.ssl)
 
     @property
     def websocket_url(self) -> str:
@@ -258,19 +282,24 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
     async def _run(self) -> None:
         """Connect, consume events, and retry with bounded jittered backoff."""
         attempt = 0
-        session = async_get_clientsession(self.hass)
+        session = self.session
         while not self._stopped.is_set():
+            connected_at: float | None = None
             try:
                 async with session.ws_connect(
                     self.websocket_url,
                     headers={"Authorization": self.authorization},
                 ) as websocket:
+                    connected_at = self._monotonic()
                     self._mark_connected()
                     async_update_repairs(self.hass, self.app_version, self.disconnected_for)
                     await websocket.send_json({"type": "subscribe", "topics": EVENT_TOPICS})
                     await self._async_refresh_config()
                     self.async_set_updated_data(self.latest_state)
                     await self._consume(websocket)
+                if websocket.close_code in WS_AUTH_CLOSE_CODES:
+                    self._auth_rejected(f"WebSocket closed with code {websocket.close_code}")
+                    return
                 if not self._stopped.is_set():
                     self._mark_disconnected()
             except asyncio.CancelledError:
@@ -278,16 +307,40 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
             except (aiohttp.ClientError, OSError, RuntimeError, TimeoutError) as err:
                 if self._stopped.is_set():
                     return
+                if (
+                    isinstance(err, aiohttp.ClientResponseError)
+                    and err.status in AUTH_REJECTED_STATUSES
+                ):
+                    self._auth_rejected(f"HTTP {err.status}")
+                    return
                 self.async_set_update_error(err)
                 self._mark_disconnected(err)
                 async_update_repairs(self.hass, self.app_version, self.disconnected_for)
             if self._stopped.is_set():
                 return
+            if (
+                connected_at is not None
+                and self._monotonic() - connected_at >= HEALTHY_SESSION_SECONDS
+            ):
+                # A healthy session ends the outage; the next one starts from the base delay.
+                attempt = 0
             delay = min(MAX_BACKOFF, BASE_BACKOFF * (2**attempt))
             delay *= 0.5 + self._random() * 0.5
             attempt = min(attempt + 1, 30)
             async_update_repairs(self.hass, self.app_version, self.disconnected_for)
             await self._sleep(delay)
+
+    def _auth_rejected(self, reason: str) -> None:
+        """Stop reconnecting with a rejected token and ask the user to reauthenticate.
+
+        Retrying cannot succeed until the token changes. A successful reauthentication
+        reloads the entry, which starts a new connection with the new token.
+        """
+        error = ConfigEntryAuthFailed(f"ToneWatch rejected the API token ({reason})")
+        self.async_set_update_error(error)
+        self._mark_disconnected(error)
+        async_update_repairs(self.hass, self.app_version, self.disconnected_for)
+        self.entry.async_start_reauth(self.hass)
 
     def _mark_disconnected(self, error: Exception | None = None) -> None:
         """Record a disconnected transition and log it once."""
@@ -317,7 +370,12 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         """Consume server messages until the socket closes."""
         async for message in websocket:
             if message.type is aiohttp.WSMsgType.TEXT:
-                payload = message.json()
+                try:
+                    payload = message.json()
+                except ValueError:
+                    # The frame body is not logged; it can carry call details.
+                    _LOGGER.debug("Skipped a ToneWatch WebSocket frame that is not valid JSON")
+                    continue
                 if isinstance(payload, dict):
                     if payload.get("type") == "ping":
                         await websocket.send_json({"type": "pong"})
@@ -430,7 +488,9 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
         elif event_type == "call_enriched":
             last_call = self.latest_state.get("last_call", {})
             if isinstance(last_call, dict) and last_call.get("call_id") == data.get("call_id"):
-                last_call["cad_incident"] = data.get("incident")
+                last_call["cad_incident"] = incident_fields(
+                    data.get("incident"), include_address=self.include_incident_address
+                )
         elif event_type == "call_transcribed":
             self._apply_transcript(data)
         elif event_type == "call_archived":
@@ -504,6 +564,9 @@ class ToneWatchCoordinator(DataUpdateCoordinator[EventData]):
                 **location,
             },
         )
+        # Closes can be missed, so keep only the most recently opened calls on the map.
+        while len(active_calls) > MAX_TRACKED_CALLS:
+            del active_calls[next(iter(active_calls))]
 
     async def _async_refresh_config(self) -> None:
         """Refresh configured entities after a pushed configuration change."""

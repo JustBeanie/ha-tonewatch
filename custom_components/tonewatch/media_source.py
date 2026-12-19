@@ -24,7 +24,7 @@ from homeassistant.helpers.http import KEY_AUTHENTICATED, HomeAssistantView
 from homeassistant.helpers.translation import async_get_exception_message
 
 from .const import DOMAIN
-from .urls import recording_url
+from .urls import is_ascii_digits, is_source_id, recording_url
 
 _LOGGER = logging.getLogger(__name__)
 PAGE_SIZE = 200
@@ -132,7 +132,7 @@ class ToneWatchMediaSource(MediaSource):
             source
             for source in (sources if isinstance(sources, list) else [])
             if isinstance(source, dict)
-            and source.get("id") not in (None, "")
+            and is_source_id(source.get("id"))
             and source.get("live_stream_enabled", True)
         ]
 
@@ -189,7 +189,7 @@ class ToneWatchMediaSource(MediaSource):
         if section != "recordings" or len(parts) > 6:
             raise Unresolvable(f"Unknown ToneWatch media id: {identifier}")
         date_parts = parts[3:]
-        if any(not part.isdigit() for part in date_parts):
+        if any(not is_ascii_digits(part) for part in date_parts):
             raise Unresolvable(f"Unknown ToneWatch media id: {identifier}")
         try:
             if date_parts:
@@ -269,7 +269,7 @@ class ToneWatchMediaSource(MediaSource):
         ToneWatch answers HEAD on the stream path with 404 when the source is unknown or
         its live stream is disabled, and with 200 otherwise.
         """
-        session = async_get_clientsession(self.hass)
+        session = async_get_clientsession(self.hass, verify_ssl=coordinator.verify_ssl)
         try:
             async with session.head(
                 f"{coordinator.base_url}/api/sources/{quote(source_id, safe='')}/live.mp3",
@@ -287,7 +287,9 @@ class ToneWatchMediaSource(MediaSource):
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
         parts = item.identifier.split("/")
-        if len(parts) < 3 or (not parts[2].isdigit() and parts[0] != "live"):
+        if len(parts) < 3 or not (
+            is_source_id(parts[2]) if parts[0] == "live" else is_ascii_digits(parts[2])
+        ):
             raise Unresolvable(f"Unknown ToneWatch media id: {item.identifier}")
         coordinator = self._coordinator(parts[1])
         if parts[0] == "recording" and len(parts) == 4:
@@ -377,7 +379,7 @@ class ToneWatchMediaView(HomeAssistantView):
         if not request.get(KEY_AUTHENTICATED, False):
             raise web.HTTPUnauthorized
         coordinator = self.hass.data.get(DOMAIN, {}).get(entry_id)
-        if coordinator is None or not recording_id.isdigit():
+        if coordinator is None or not is_ascii_digits(recording_id):
             raise web.HTTPNotFound
         headers = {
             "Authorization": coordinator.authorization,
@@ -387,7 +389,7 @@ class ToneWatchMediaView(HomeAssistantView):
             headers["Range"] = request.headers["Range"]
         if request.headers.get("If-Range"):
             headers["If-Range"] = request.headers["If-Range"]
-        session = async_get_clientsession(self.hass)
+        session = async_get_clientsession(self.hass, verify_ssl=coordinator.verify_ssl)
         upstream_url = self.upstream_url(coordinator, recording_id)
         if upstream_url is None:
             raise web.HTTPNotFound
@@ -464,9 +466,11 @@ class ToneWatchLiveView(HomeAssistantView):
         if not request.get(KEY_AUTHENTICATED, False):
             raise web.HTTPUnauthorized
         coordinator = self.hass.data.get(DOMAIN, {}).get(entry_id)
-        if coordinator is None or not source_id:
+        # The id becomes a path segment of the minting request, so a value such as ".."
+        # must never reach it.
+        if coordinator is None or not is_source_id(source_id):
             raise web.HTTPNotFound
-        session = async_get_clientsession(self.hass)
+        session = async_get_clientsession(self.hass, verify_ssl=coordinator.verify_ssl)
         try:
             upstream_url = await self._signed_url(coordinator, source_id)
             timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=60)

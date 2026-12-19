@@ -26,6 +26,8 @@ async def test_diagnostics_redacts_all_secrets_and_includes_connection_state(has
             "api_token": "fixture-token",
             "password": "fixture-password",
             "live_secret": "fixture-live-secret",
+            "token": "fixture-generic-token",
+            "api_key": "fixture-api-key",
         },
     )
     coordinator = ToneWatchCoordinator(hass, entry)
@@ -39,6 +41,8 @@ async def test_diagnostics_redacts_all_secrets_and_includes_connection_state(has
     assert "fixture-token" not in serialized
     assert "fixture-password" not in serialized
     assert "fixture-live-secret" not in serialized
+    assert "fixture-generic-token" not in serialized
+    assert "fixture-api-key" not in serialized
     assert payload["connection_state"] == "disconnected"
     assert payload["tone_set_count"] == 1
     assert payload["source_count"] == 1

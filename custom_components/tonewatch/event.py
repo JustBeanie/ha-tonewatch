@@ -10,8 +10,9 @@ from homeassistant.core import HomeAssistant
 
 from .agency import agency_fields
 from .api import ToneWatchCoordinator
-from .call_data import archive_fields, transcript_attributes, transcript_fields
+from .call_data import archive_fields, incident_fields, transcript_attributes, transcript_fields
 from .entity import ToneWatchEntity
+from .urls import is_ascii_digits
 
 PARALLEL_UPDATES = 0
 
@@ -24,7 +25,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             ToneWatchActivityEvent(coordinator, "tone_discovered"),
-            ToneWatchActivityEvent(coordinator, "call_enriched"),
+            ToneWatchCallEnrichedEvent(coordinator),
             ToneWatchTranscriptEvent(coordinator),
             ToneWatchArchiveEvent(coordinator),
         ]
@@ -47,6 +48,9 @@ async def async_setup_entry(
 
 class ToneWatchEvent(ToneWatchEntity, EventEntity):
     """One event entity per tone set."""
+
+    # Transcripts can contain names and addresses; keep them out of recorder history.
+    _unrecorded_attributes = frozenset({"transcript"})
 
     def __init__(self, coordinator: ToneWatchCoordinator, item_id: str) -> None:
         super().__init__(coordinator, "event", item_id)
@@ -114,7 +118,7 @@ class ToneWatchEvent(ToneWatchEntity, EventEntity):
 
     def _recording_proxy_url(self, value: Any) -> str | None:
         """Return the HA-authenticated recording proxy path when possible."""
-        if value in (None, "") or not str(value).isdigit():
+        if value in (None, "") or not is_ascii_digits(str(value)):
             return None
         return f"/api/tonewatch/media/{self.coordinator.entry.entry_id}/{value}"
 
@@ -151,7 +155,6 @@ class ToneWatchActivityEvent(ToneWatchEntity, EventEntity):
                 "count",
                 "feed_id",
                 "incident_id",
-                "incident",
                 "test",
                 "drill",
             )
@@ -174,8 +177,34 @@ class ToneWatchActivityEvent(ToneWatchEntity, EventEntity):
         super()._handle_coordinator_update()
 
 
+class ToneWatchCallEnrichedEvent(ToneWatchActivityEvent):
+    """Fire when ToneWatch matches a call to a CAD incident.
+
+    The incident is reduced to an allowlist of fields. Its address and cross streets are
+    included only when the user opts in, and the incident is never written to the
+    recorder, so it does not outlive ToneWatch's own CAD retention in Home Assistant.
+    """
+
+    _unrecorded_attributes = frozenset({"incident"})
+
+    def __init__(self, coordinator: ToneWatchCoordinator) -> None:
+        super().__init__(coordinator, "call_enriched")
+
+    def _attributes(self, data: dict[str, Any]) -> dict[str, Any]:
+        attrs = super()._attributes(data)
+        incident = incident_fields(
+            data.get("incident"), include_address=self.coordinator.include_incident_address
+        )
+        if incident is not None:
+            attrs["incident"] = incident
+        return attrs
+
+
 class ToneWatchTranscriptEvent(ToneWatchActivityEvent):
     """Fire when ToneWatch stores a transcript for a closed call."""
+
+    # Transcripts can contain names and addresses; keep them out of recorder history.
+    _unrecorded_attributes = frozenset({"transcript"})
 
     def __init__(self, coordinator: ToneWatchCoordinator) -> None:
         super().__init__(coordinator, "call_transcribed")

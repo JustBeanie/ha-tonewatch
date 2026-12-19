@@ -11,6 +11,14 @@
 - Add an **Archived call** event entity and the `tonewatch_call_archived` bus event with per-target archive status, accumulated for each call and also shown on tone set event entities.
 - Label recordings moved to an archive target in the Media tab, and explain with a translated error when the archive cannot serve an offloaded recording.
 - Require ToneWatch 0.7.0 or newer. The version repair issue now appears below 0.7.0.
+- Security fixes:
+  - CAD-enriched call events publish only an allowlist of incident fields. The address and cross streets need a new opt-in option, and the incident and transcript attributes are never written to the recorder.
+  - Zeroconf rediscovery no longer moves a configured instance to the announced address, so another host on the LAN cannot receive its API token. Use **Reconfigure** to move an instance.
+  - Add **Use HTTPS** and **Verify the TLS certificate** settings, so the API token and audio can travel over HTTPS and WSS. Existing entries are migrated and keep plain HTTP.
+  - A WebSocket frame that is not valid JSON is skipped instead of stopping the push connection.
+  - Live source IDs must match ToneWatch's ID format in the Media tab, the live proxy, and `tonewatch.play_live`.
+  - A rejected token during reconnect now stops retrying and starts reauthentication.
+  - Reset the reconnect backoff after a healthy session, cap open calls on the map at 50, redact generic `token` and `api_key` keys in diagnostics, and accept only ASCII digits as recording IDs.
 
 ## 0.3.0
 

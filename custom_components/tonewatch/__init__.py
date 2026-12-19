@@ -9,7 +9,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
 from .api import ToneWatchCoordinator
-from .const import DOMAIN
+from .const import CONF_SSL, CONF_VERIFY_SSL, DEFAULT_SSL, DEFAULT_VERIFY_SSL, DOMAIN
 from .const import PLATFORMS as PLATFORM_NAMES
 from .services import async_register as async_register_services
 
@@ -22,6 +22,21 @@ async def async_setup(hass: HomeAssistant, _config: dict[str, object]) -> bool:
     """Set up the integration domain."""
     hass.data.setdefault(DOMAIN, {})
     async_register_services(hass)
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ToneWatchConfigEntry) -> bool:
+    """Migrate an older config entry to the current version."""
+    if entry.version > 2:
+        # Written by a newer release; this one cannot read it.
+        return False
+    if entry.version == 1:
+        # Version 1 always connected over plain HTTP, which is what these defaults keep.
+        hass.config_entries.async_update_entry(
+            entry,
+            data={CONF_SSL: DEFAULT_SSL, CONF_VERIFY_SSL: DEFAULT_VERIFY_SSL, **entry.data},
+            version=2,
+        )
     return True
 
 
